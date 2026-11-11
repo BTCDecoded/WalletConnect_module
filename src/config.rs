@@ -22,15 +22,22 @@ pub struct IndexConfig {
     /// Page cache of the database in MiB (default 128, range 8 to 4096).
     #[serde(default = "default_cache_mb")]
     pub cache_mb: u64,
+    /// Raw blocks kept in memory to answer wallet questions, in MiB (default 64, range 4 to 4096).
+    #[serde(default = "default_block_cache_mb")]
+    pub block_cache_mb: u64,
 }
 
 fn default_cache_mb() -> u64 {
     128
 }
 
+fn default_block_cache_mb() -> u64 {
+    64
+}
+
 impl Default for IndexConfig {
     fn default() -> Self {
-        Self { cache_mb: default_cache_mb() }
+        Self { cache_mb: default_cache_mb(), block_cache_mb: default_block_cache_mb() }
     }
 }
 
@@ -146,6 +153,9 @@ impl Config {
         if !(8..=4096).contains(&self.index.cache_mb) {
             bail!("[index] cache_mb must be between 8 and 4096");
         }
+        if !(4..=4096).contains(&self.index.block_cache_mb) {
+            bail!("[index] block_cache_mb must be between 4 and 4096");
+        }
         Ok(())
     }
 }
@@ -254,5 +264,9 @@ max_clients = 8
         let c = Config::parse(&more).unwrap();
         assert_eq!((c.index.cache_mb, c.electrum.serve_during_node_sync), (64, true));
         assert!(Config::parse(&format!("{FULL}[index]\ncache_mb = 1\n")).is_err());
+        assert_eq!(c.index.block_cache_mb, 64);
+        let c = Config::parse(&format!("{FULL}[index]\nblock_cache_mb = 16\n")).unwrap();
+        assert_eq!((c.index.cache_mb, c.index.block_cache_mb), (128, 16));
+        assert!(Config::parse(&format!("{FULL}[index]\nblock_cache_mb = 2\n")).is_err());
     }
 }

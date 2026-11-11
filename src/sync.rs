@@ -7,16 +7,13 @@
 //! The first block of a window must extend the stored header below it; if it does not, the
 //! chain changed and the round starts again with a fork search.
 
-use crate::block::{from_display_hex, header_hash, parse_block, prev_hash, to_display_hex};
+use crate::block::{block_facts, from_display_hex, header_hash, parse_block, prev_hash, to_display_hex};
 use crate::chain::{ChainEvent, Core, Header};
 use crate::mempool;
 use crate::rpc::{MAX_BATCH, RpcError};
 use crate::status::Phase;
 use anyhow::{Context, Result, anyhow, bail};
 use blvm_protocol::Hash;
-use blvm_wallet_index::{
-    header_at_with, header_tip_with, index_block_with, rollback_from_with,
-};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -149,18 +146,16 @@ impl Syncer {
         }
     }
 
-    /// Rows of unconfirmed transactions are in the database but not in memory after a restart:
-    /// drop them, the first mempool refresh fetches what the node still has.
+    /// Unconfirmed transactions live in memory only, so a new process starts with none; this
+    /// makes sure of it. The first mempool refresh fetches what the node still has.
     pub fn start_clean(&self) {
-        if let Err(e) = mempool::reset(&self.core) {
-            tracing::warn!("sync: could not clear old unconfirmed rows: {}", scrub(&format!("{e:#}")));
-        }
+        mempool::reset(&self.core);
     }
 
     /// Run until the task is dropped.
     pub async fn run(&self) {
         self.start_clean();
-        if let Ok(Some((height, _))) = header_tip_with(&*self.core.store) {
+        if let Ok(Some((height, _))) = self.core.store.tip() {
             self.core.shared.update(|p| p.indexed_height = Some(height));
         }
         let mut first = true;
@@ -225,7 +220,7 @@ impl Syncer {
         let core = &self.core;
         if !first {
             let best = self.node_hash("getbestblockhash", json!([])).await?;
-            let local = header_tip_with(&*core.store)?;
+            let local = core.store.tip()?;
             if let Some((height, header)) = local {
                 if header_hash(&header) == best {
                     let allow = self.may_become_ready().await;
@@ -306,7 +301,7 @@ impl Syncer {
             .as_u64()
             .context("getblockcount returned no number")?;
         let tip_hash = self.node_hash("getblockhash", json!([height])).await?;
-        let local = header_tip_with(&*core.store)?;
+        let local = core.store.tip()?;
         core.shared.update(|p| {
             p.node_reachable = true;
             p.error = None;
@@ -366,7 +361,7 @@ impl Syncer {
             for (h, answer) in heights.iter().zip(answers) {
                 let Ok(Value::String(text)) = answer else { continue };
                 let (Some(node), Some(stored)) =
-                    (from_display_hex(&text), header_at_with(&*core.store, *h)?)
+                    (from_display_hex(&text), core.store.header(*h)?)
                 else {
                     continue;
                 };
@@ -390,19 +385,18 @@ impl Syncer {
             }
             top = low - 1;
         };
-        let (removed, mut changed) = rollback_from_with(&*core.store, fork + 1)?;
-        changed.extend(mempool::reset(core)?);
+        core.store.rollback_to(fork)?;
+        mempool::reset(core);
         core.forget_blocks();
-        tracing::info!("reorg: rolled back to height {fork} ({removed} rows)");
+        // Reorganisations are rare: every cached state goes and every watched script is told.
+        core.watch.invalidate_all();
+        let changed = core.watch.all();
+        tracing::info!("reorg: rolled back to height {fork}");
         core.shared.update(|p| p.indexed_height = Some(fork));
-        if let Some(header) = header_at_with(&*core.store, fork)? {
-            if let Ok(header) = Header::try_from(header) {
-                core.emit(ChainEvent::NewTip { height: fork, header });
-            }
+        if let Some(header) = core.store.header(fork)? {
+            core.emit(ChainEvent::NewTip { height: fork, header });
         }
         if !changed.is_empty() {
-            changed.sort_unstable();
-            changed.dedup();
             core.emit(ChainEvent::ScriptsChanged(changed));
         }
         Ok(fork + 1)
@@ -434,10 +428,10 @@ impl Syncer {
                     due
                 };
                 let track = !core.mempool.read().unwrap_or_else(|p| p.into_inner()).is_empty();
-                let store = core.store.clone();
+                let work = core.clone();
                 let stop = self.stop.clone();
                 let outcome = tokio::task::spawn_blocking(move || {
-                    index_window(&store, window, track, flush, &stop)
+                    index_window(&work, window, track, flush, &stop)
                 })
                 .await??;
                 match outcome {
@@ -467,26 +461,12 @@ impl Syncer {
         txids: Vec<Hash>,
     ) {
         let core = &self.core;
+        // The block rows are written: cached states of the scripts it touched are stale.
+        core.watch.invalidate(&changed);
         if !txids.is_empty() {
-            // Confirmed transactions leave the unconfirmed set; their unconfirmed children get
-            // their rows again (see `mempool::after_block`). Off the async threads: it is
-            // database work.
-            let work = core.clone();
-            let result = tokio::task::spawn_blocking(move || mempool::after_block(&work, &txids)).await;
-            match result {
-                Ok(Ok(more)) => changed.extend(more),
-                other => {
-                    let why = match other {
-                        Ok(Err(e)) => scrub(&format!("{e:#}")),
-                        _ => "task stopped".into(),
-                    };
-                    tracing::warn!("sync: unconfirmed rows after a block: {why}; starting them over");
-                    match mempool::reset(core) {
-                        Ok(more) => changed.extend(more),
-                        Err(e) => tracing::warn!("sync: reset failed: {}", scrub(&format!("{e:#}"))),
-                    }
-                }
-            }
+            // Confirmed transactions leave the unconfirmed set; tracked children of theirs are
+            // listed differently now (see `mempool::after_block`).
+            changed.extend(mempool::after_block(core, &txids));
             changed.sort_unstable();
             changed.dedup();
         }
@@ -607,14 +587,15 @@ async fn fetch_loop(
 
 /// Index one window on a blocking thread.
 fn index_window(
-    store: &crate::store::SledStore,
+    core: &Core,
     window: Window,
     track_txids: bool,
     flush: bool,
     stop: &AtomicBool,
 ) -> Result<WindowOutcome> {
+    let store = &core.store;
     if window.start > 0 {
-        let below = header_at_with(store, window.start - 1)?;
+        let below = store.header(window.start - 1)?;
         let first_prev = prev_hash(&window.blocks[0]);
         if below.map(|h| header_hash(&h)) != first_prev {
             return Ok(WindowOutcome::Reorg);
@@ -629,12 +610,16 @@ fn index_window(
             return Ok(WindowOutcome::Stopped);
         }
         let parsed = parse_block(raw)?;
-        let (_, scripts) = index_block_with(store, &parsed.block, window.start + i as u64)?;
-        changed.extend(scripts);
+        let facts = block_facts(&parsed);
+        last_header.copy_from_slice(&raw[..80]);
+        store.put_block(window.start + i as u64, &last_header, &facts)?;
+        // Watched scripts this block pays or spends from. Asked after the rows are written: a
+        // script watched from now on is resolved after this block, one watched before is in the
+        // answer. The caller drops their cached states once the window is done.
+        changed.extend(core.watch.affected(facts.scripts.iter(), facts.spends.iter()));
         if track_txids {
             txids.extend(parsed.txids);
         }
-        last_header.copy_from_slice(&raw[..80]);
         count += 1;
     }
     if flush {
@@ -695,7 +680,7 @@ mod tests {
         let (height, header) = r.chain.tip().unwrap().unwrap();
         assert_eq!(height, 5);
         assert_eq!(header.to_vec(), r.node.chain.lock().unwrap()[5][..80].to_vec());
-        assert_eq!(r.chain.balance(&sh(S0)).unwrap(), (250, 0), "genesis has no body, so no coinbase");
+        assert_eq!(r.chain.balance(&sh(S0)).await.unwrap(), (250, 0), "genesis has no body, so no coinbase");
         assert_eq!(r.chain.headers(2, 10).unwrap().len(), 4);
         assert_eq!(r.syncer.step(false, false).await.unwrap(), Step::Idle);
         assert!(r.chain.is_ready());
@@ -706,7 +691,7 @@ mod tests {
         assert_eq!(r.syncer.step(false, false).await.unwrap(), Step::Worked);
         assert_eq!(r.syncer.step(false, false).await.unwrap(), Step::Idle);
         assert_eq!(r.chain.tip().unwrap().unwrap().0, 7);
-        assert_eq!(r.chain.balance(&sh(S0)).unwrap().0, 350);
+        assert_eq!(r.chain.balance(&sh(S0)).await.unwrap().0, 350);
         let snapshot = r.core.shared.snapshot();
         assert_eq!((snapshot.indexed_height, snapshot.state()), (Some(7), "ready"));
     }
@@ -718,11 +703,11 @@ mod tests {
         for (h, raw) in r.node.chain.lock().unwrap().iter().take(3).enumerate() {
             let raw = if h == 0 { &raw[..80] } else { &raw[..] };
             let parsed = parse_block(raw).unwrap();
-            index_block_with(&*r.core.store, &parsed.block, h as u64).unwrap();
+            r.core.store.put_block(h as u64, &raw[..80].try_into().unwrap(), &block_facts(&parsed)).unwrap();
         }
         r.syncer.step(true, false).await.unwrap();
         assert_eq!(r.chain.tip().unwrap().unwrap().0, 5);
-        assert_eq!(r.chain.balance(&sh(S0)).unwrap().0, 250);
+        assert_eq!(r.chain.balance(&sh(S0)).await.unwrap().0, 250);
     }
 
     #[tokio::test]
@@ -735,7 +720,7 @@ mod tests {
         blocks[5] = fix;
         let r = rig(blocks);
         r.syncer.step(true, false).await.unwrap();
-        assert_eq!(r.chain.balance(&sh(S3)).unwrap().0, 7);
+        assert_eq!(r.chain.balance(&sh(S3)).await.unwrap().0, 7);
         let mut events = r.chain.subscribe();
 
         let fork_base = block_hash(&r.node.chain.lock().unwrap()[3]);
@@ -744,8 +729,8 @@ mod tests {
         assert_eq!(r.chain.tip().unwrap().unwrap().0, 7);
         let node_tip = r.node.chain.lock().unwrap()[7][..80].to_vec();
         assert_eq!(r.chain.tip().unwrap().unwrap().1.to_vec(), node_tip);
-        assert_eq!(r.chain.balance(&sh(S3)).unwrap(), (0, 0));
-        assert_eq!(r.chain.balance(&sh(S0)).unwrap().0, 7 * 50);
+        assert_eq!(r.chain.balance(&sh(S3)).await.unwrap(), (0, 0));
+        assert_eq!(r.chain.balance(&sh(S0)).await.unwrap().0, 7 * 50);
         assert_eq!(r.syncer.step(false, false).await.unwrap(), Step::Idle);
         let mut saw_tip = false;
         while let Ok(event) = events.try_recv() {
@@ -763,7 +748,7 @@ mod tests {
         r.node.chain.lock().unwrap().truncate(4);
         r.syncer.step(false, false).await.unwrap();
         assert_eq!(r.chain.tip().unwrap().unwrap().0, 3);
-        assert_eq!(r.chain.balance(&sh(S0)).unwrap().0, 150);
+        assert_eq!(r.chain.balance(&sh(S0)).await.unwrap().0, 150);
     }
 
     #[tokio::test]
@@ -779,22 +764,27 @@ mod tests {
             pool.push((txid(&t1), raw_tx(&t1)));
             pool.push((txid(&t2), raw_tx(&t2)));
         }
+        // Sessions would have subscribed to these; the registry reports changes for them only.
+        for script in [S0, S3] {
+            r.chain.watch(&sh(script));
+        }
+        r.chain.confirmed_history(&sh(S0)).await.unwrap();
         let mut events = r.chain.subscribe();
         r.syncer.step(false, true).await.unwrap();
 
-        let e1 = r.chain.mempool_entries(&sh(S1)).unwrap();
+        let e1 = r.chain.mempool_entries(&sh(S1)).await.unwrap();
         assert_eq!(e1.len(), 2, "creating tx and the child that spends it");
         let by_id = |id: Hash| e1.iter().find(|e| e.txid == id).cloned().unwrap();
         assert_eq!((by_id(txid(&t1)).fee, by_id(txid(&t1)).has_unconfirmed_inputs), (1, false));
         assert_eq!((by_id(txid(&t2)).fee, by_id(txid(&t2)).has_unconfirmed_inputs), (1, true));
-        assert_eq!(r.chain.balance(&sh(S0)).unwrap(), (100, -50));
-        assert_eq!(r.chain.unspent(&sh(S0)).unwrap().len(), 1);
-        assert_eq!(r.chain.balance(&sh(S1)).unwrap(), (0, 0));
-        assert_eq!(r.chain.balance(&sh(S2)).unwrap(), (0, 19));
-        let s3 = r.chain.unspent(&sh(S3)).unwrap();
+        assert_eq!(r.chain.balance(&sh(S0)).await.unwrap(), (100, -50));
+        assert_eq!(r.chain.unspent(&sh(S0)).await.unwrap().len(), 1);
+        assert_eq!(r.chain.balance(&sh(S1)).await.unwrap(), (0, 0));
+        assert_eq!(r.chain.balance(&sh(S2)).await.unwrap(), (0, 19));
+        let s3 = r.chain.unspent(&sh(S3)).await.unwrap();
         assert_eq!((s3.len(), s3[0].value, s3[0].height), (1, 29, 0));
         assert_eq!(
-            r.chain.tx_state(&txid(&t2)).unwrap(),
+            r.chain.tx_state(&txid(&t2)).await.unwrap(),
             Some(TxState::Mempool { has_unconfirmed_inputs: true })
         );
         assert_eq!(r.chain.raw_transaction(&txid(&t1)).await.unwrap(), Some(raw_tx(&t1)));
@@ -807,17 +797,17 @@ mod tests {
         // The child leaves the node's mempool.
         r.node.mempool.lock().unwrap().retain(|(id, _)| *id != txid(&t2));
         r.syncer.step(false, true).await.unwrap();
-        assert!(r.chain.mempool_entries(&sh(S3)).unwrap().is_empty());
-        assert_eq!(r.chain.balance(&sh(S1)).unwrap(), (0, 30));
+        assert!(r.chain.mempool_entries(&sh(S3)).await.unwrap().is_empty());
+        assert_eq!(r.chain.balance(&sh(S1)).await.unwrap(), (0, 30));
 
         // A block confirms T1 and T2.
         let prev = block_hash(&r.node.chain.lock().unwrap()[2]);
         r.node.push(mk_block(prev, 77, vec![tx(77, &[], &[(50, S0)]), t1.clone(), t2.clone()]));
         r.node.mempool.lock().unwrap().clear();
         assert_eq!(r.syncer.step(false, false).await.unwrap(), Step::Worked);
-        assert!(r.chain.mempool_entries(&sh(S1)).unwrap().is_empty());
-        assert_eq!(r.chain.tx_height(&txid(&t1)).unwrap(), Some(3));
-        assert_eq!(r.chain.balance(&sh(S3)).unwrap(), (29, 0));
+        assert!(r.chain.mempool_entries(&sh(S1)).await.unwrap().is_empty());
+        assert_eq!(r.chain.tx_height(&txid(&t1)).await.unwrap(), Some(3));
+        assert_eq!(r.chain.balance(&sh(S3)).await.unwrap(), (29, 0));
         assert!(r.core.mempool.read().unwrap().txs.is_empty());
         // Confirmed transactions are cut out of their block (fetched once, then cached).
         assert_eq!(r.chain.raw_transaction(&txid(&t2)).await.unwrap(), Some(raw_tx(&t2)));
@@ -891,23 +881,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn leftover_mempool_rows_are_dropped_at_start() {
+    async fn a_restarted_service_does_not_show_a_mempool_transaction_that_is_gone() {
         let r = synced(3).await;
         let t1 = tx(100, &[(coinbase_of(&r, 1), 0)], &[(30, S1), (19, S2)]);
         r.node.mempool.lock().unwrap().push((txid(&t1), raw_tx(&t1)));
         r.syncer.step(false, true).await.unwrap();
-        assert_eq!(r.chain.mempool_entries(&sh(S1)).unwrap().len(), 1);
+        assert_eq!(r.chain.mempool_entries(&sh(S1)).await.unwrap().len(), 1);
 
-        // The gateway restarts (new memory, same database) and the node has dropped the tx.
+        // The gateway restarts (new memory, same database) and the node has dropped the tx:
+        // nothing about unconfirmed transactions is stored, so nothing outlives the restart.
         r.node.mempool.lock().unwrap().clear();
         let core = Core::new(r.core.store.clone(), r.node.client(), Arc::new(Shared::new()));
         let chain = Chain::new(core.clone());
-        let syncer = Syncer::new(core, Arc::new(AtomicBool::new(false)), SyncTuning::default());
-        assert_eq!(chain.mempool_entries(&sh(S1)).unwrap().len(), 1, "the row outlives the restart");
+        let syncer = Syncer::new(core.clone(), Arc::new(AtomicBool::new(false)), SyncTuning::default());
+        assert!(chain.mempool_entries(&sh(S1)).await.unwrap().is_empty());
+        assert_eq!(r.chain.mempool_entries(&sh(S1)).await.unwrap().len(), 1, "the old process still has it");
+        syncer.step(true, false).await.unwrap();
+        syncer.step(false, true).await.unwrap();
         syncer.start_clean();
-        assert!(chain.mempool_entries(&sh(S1)).unwrap().is_empty());
-        assert!(chain.mempool_entries(&sh(S2)).unwrap().is_empty());
-        assert_eq!(chain.balance(&sh(S1)).unwrap(), (0, 0));
+        assert!(chain.mempool_entries(&sh(S1)).await.unwrap().is_empty());
+        assert!(chain.mempool_entries(&sh(S2)).await.unwrap().is_empty());
+        assert_eq!(chain.balance(&sh(S1)).await.unwrap(), (0, 0));
     }
 
     #[tokio::test]
@@ -920,8 +914,11 @@ mod tests {
             pool.push((txid(&t1), raw_tx(&t1)));
             pool.push((txid(&t2), raw_tx(&t2)));
         }
+        for script in [S1, S3] {
+            r.chain.watch(&sh(script));
+        }
         r.syncer.step(false, true).await.unwrap();
-        let before = crate::electrum::History::read(&r.chain, &sh(S1), 100).unwrap();
+        let before = crate::electrum::History::read(&r.chain, &sh(S1), 100, true).await.unwrap();
         assert_eq!(before.mempool.len(), 2);
         let height_of = |id: &Hash| before.mempool.iter().find(|e| e.0 == to_display_hex(id)).map(|e| e.1);
         assert_eq!((height_of(&txid(&t1)), height_of(&txid(&t2))), (Some(0), Some(-1)));
@@ -933,13 +930,13 @@ mod tests {
         let mut events = r.chain.subscribe();
         assert_eq!(r.syncer.step(false, false).await.unwrap(), Step::Worked);
 
-        let history = crate::electrum::History::read(&r.chain, &sh(S1), 100).unwrap();
+        let history = crate::electrum::History::read(&r.chain, &sh(S1), 100, true).await.unwrap();
         assert_eq!(history.confirmed, vec![(to_display_hex(&txid(&t1)), 3)]);
         assert_eq!(history.mempool.len(), 1, "the child is listed under the parent owner");
         assert_eq!((history.mempool[0].0.clone(), history.mempool[0].1), (to_display_hex(&txid(&t2)), 0));
-        assert_eq!(r.chain.balance(&sh(S1)).unwrap(), (30, -30));
-        assert!(r.chain.unspent(&sh(S1)).unwrap().is_empty());
-        let s3 = r.chain.unspent(&sh(S3)).unwrap();
+        assert_eq!(r.chain.balance(&sh(S1)).await.unwrap(), (30, -30));
+        assert!(r.chain.unspent(&sh(S1)).await.unwrap().is_empty());
+        let s3 = r.chain.unspent(&sh(S3)).await.unwrap();
         assert_eq!((s3.len(), s3[0].value, s3[0].height), (1, 29, 0));
         let changed = changed_scripts(&mut events);
         assert!(changed.contains(&sh(S1)), "the owner is told: the child moved from -1 to 0");
@@ -956,6 +953,9 @@ mod tests {
             pool.push((txid(&t1), raw_tx(&t1)));
             pool.push((txid(&t2), raw_tx(&t2)));
         }
+        for script in [S1, S3] {
+            r.chain.watch(&sh(script));
+        }
         r.syncer.step(false, true).await.unwrap();
         let mut events = r.chain.subscribe();
         r.node.mempool.lock().unwrap().retain(|(id, _)| *id != txid(&t2));
@@ -963,7 +963,7 @@ mod tests {
         let changed = changed_scripts(&mut events);
         assert!(changed.contains(&sh(S1)), "S1 owned the spent output");
         assert!(changed.contains(&sh(S3)));
-        assert_eq!(r.chain.mempool_entries(&sh(S1)).unwrap().len(), 1);
+        assert_eq!(r.chain.mempool_entries(&sh(S1)).await.unwrap().len(), 1);
 
         // The parent goes while a child stays (a replaced parent): the child's scripts are told.
         r.node.mempool.lock().unwrap().push((txid(&t2), raw_tx(&t2)));
@@ -1021,11 +1021,12 @@ mod tests {
     async fn a_broadcast_transaction_is_indexed_at_once() {
         let r = synced(3).await;
         let t1 = tx(100, &[(coinbase_of(&r, 1), 0)], &[(30, S1)]);
+        r.chain.watch(&sh(S1));
         let mut events = r.chain.subscribe();
         let id = r.chain.broadcast(&hex::encode(raw_tx(&t1))).await.unwrap();
         assert_eq!(id, to_display_hex(&txid(&t1)));
-        assert_eq!(r.chain.tx_state(&txid(&t1)).unwrap(), Some(TxState::Mempool { has_unconfirmed_inputs: false }));
-        assert_eq!(r.chain.mempool_entries(&sh(S1)).unwrap().len(), 1);
+        assert_eq!(r.chain.tx_state(&txid(&t1)).await.unwrap(), Some(TxState::Mempool { has_unconfirmed_inputs: false }));
+        assert_eq!(r.chain.mempool_entries(&sh(S1)).await.unwrap().len(), 1);
         assert!(changed_scripts(&mut events).contains(&sh(S1)));
     }
 

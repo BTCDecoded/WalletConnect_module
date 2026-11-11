@@ -5,8 +5,8 @@ use super::protocol::{
     parse_line,
 };
 use super::{
-    CP_CHANGES_PER_MINUTE, Hub, IDLE_TIMEOUT, MAX_BATCH_ITEMS, MAX_LINE, History, blocking,
-    header_json, methods,
+    CP_CHANGES_PER_MINUTE, Hub, IDLE_TIMEOUT, MAX_BATCH_ITEMS, MAX_LINE, History, header_json,
+    methods,
 };
 use crate::chain::ChainEvent;
 use blvm_protocol::Hash;
@@ -128,6 +128,15 @@ async fn read_line<R: AsyncBufRead + Unpin>(
     }
 }
 
+impl Drop for Session {
+    /// The connection is gone: its subscriptions no longer keep any script watched.
+    fn drop(&mut self) {
+        for hash in self.subs.keys() {
+            self.hub.chain.unwatch(hash);
+        }
+    }
+}
+
 impl Session {
     pub fn new(id: u64, hub: Arc<Hub>) -> Session {
         Session {
@@ -221,16 +230,13 @@ impl Session {
         if hashes.is_empty() {
             return true;
         }
-        let chain = self.hub.chain.clone();
         let max = self.hub.max_history;
-        let computed = blocking(move || {
-            Ok(hashes
-                .into_iter()
-                .filter_map(|h| History::read(&chain, &h, max).ok().map(|history| (h, history.status())))
-                .collect::<Vec<_>>())
-        })
-        .await
-        .unwrap_or_default();
+        let mut computed = Vec::with_capacity(hashes.len());
+        for h in hashes {
+            if let Ok(history) = History::read(&self.hub.chain, &h, max, false).await {
+                computed.push((h, history.status()));
+            }
+        }
         for (hash, status) in computed {
             let Some(sub) = self.subs.get_mut(&hash) else { continue };
             if sub.status == status {
@@ -261,12 +267,7 @@ impl Session {
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 // Events were missed: bring the client up to date.
                 if self.headers_sub {
-                    let chain = self.hub.chain.clone();
-                    if let Ok(Some((height, header))) = blocking(move || {
-                        chain.tip().map_err(super::index_err)
-                    })
-                    .await
-                    {
+                    if let Ok(Some((height, header))) = self.hub.chain.tip() {
                         let params = serde_json::json!([header_json(height, &header)]);
                         if !out.send(notification("blockchain.headers.subscribe", params).to_string()) {
                             return false;
@@ -414,7 +415,7 @@ mod tests {
     async fn big_histories_are_refused_everywhere() {
         use crate::testutil::*;
         // S0 has five confirmed transactions (the genesis block has no body).
-        for (cap, why) in [(4, "exact count"), (1, "row count")] {
+        for (cap, why) in [(4, "five heights against a cap of four"), (1, "five heights against a cap of one")] {
             let mut r = rig(6, cap).await;
             let s0 = hex::encode(sh(S0));
             let mut methods = vec![
@@ -423,10 +424,8 @@ mod tests {
                 "blockchain.scripthash.listunspent",
                 "blockchain.scripthash.subscribe",
             ];
-            if cap == 1 {
-                // The balance is a single number: only the row count guards it.
-                methods.push("blockchain.scripthash.get_balance");
-            }
+            // The balance is a single number, but it needs the same resolution: guarded too.
+            methods.push("blockchain.scripthash.get_balance");
             for method in methods {
                 let answer = ask(&mut r.session, method, serde_json::json!([s0])).await;
                 assert_eq!(answer["error"]["message"], "history too large", "{method} ({why})");

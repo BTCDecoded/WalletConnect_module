@@ -1,5 +1,6 @@
-//! blvm-wallet-gateway: reads a node over JSON-RPC, keeps an address index (the engine of the
-//! Electrum module, `blvm-wallet-index`) and exposes it through [`Chain`].
+//! blvm-wallet-gateway: reads a node over JSON-RPC, keeps a compact address index (tiny
+//! prefix-and-height rows; details are read back from the node's blocks) and exposes it
+//! through [`Chain`].
 //!
 //! It never creates wallets and never touches private keys, seeds or signing.
 
@@ -13,11 +14,14 @@ pub mod server;
 pub mod status;
 pub mod store;
 pub mod sync;
+pub mod watch;
 
+#[cfg(test)]
+mod index_tests;
 #[cfg(test)]
 mod testutil;
 
-pub use chain::{Chain, ChainEvent, Header, MempoolEntry, TxState, Utxo};
+pub use chain::{Chain, ChainEvent, Header, HistoryTx, MempoolEntry, TxState, Utxo};
 pub use config::Config;
 
 use anyhow::Result;
@@ -46,10 +50,33 @@ impl Gateway {
         if let Some(parent) = config.status_file.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let store = Arc::new(SledStore::open_with_cache(&config.data_dir.join("index"), config.index.cache_mb)?);
-        let (client, _) = RpcClient::from_config(&config.node)?;
         let shared = Arc::new(Shared::new());
-        let core = Core::new(store, Arc::new(client), shared);
+        let store = match SledStore::open_with_cache(&config.data_dir.join("index"), config.index.cache_mb) {
+            Ok(store) => Arc::new(store),
+            Err(e) => {
+                // An index in another format is never touched: say so in the status file (state
+                // `error`) and stop. The user deletes the index folder and starts again.
+                if e.downcast_ref::<store::IndexFormatChanged>().is_some() {
+                    let text = e.to_string();
+                    shared.update(|p| {
+                        p.phase = status::Phase::Error;
+                        p.error = Some(text);
+                    });
+                    let doc = status_json(&shared.snapshot(), &config, unix_now());
+                    if let Err(w) = write_atomic(&config.status_file, &doc) {
+                        tracing::warn!("status file: {w}");
+                    }
+                }
+                return Err(e);
+            }
+        };
+        let (client, _) = RpcClient::from_config(&config.node)?;
+        let core = Core::with_block_cache(
+            store,
+            Arc::new(client),
+            shared,
+            (config.index.block_cache_mb as usize).saturating_mul(1024 * 1024),
+        );
         let stop = Arc::new(AtomicBool::new(false));
         let config = Arc::new(config);
         let tuning = SyncTuning {
@@ -117,5 +144,38 @@ async fn status_loop(core: Arc<Core>, config: Arc<Config>) {
             _ = tokio::time::sleep(Duration::from_secs(2)) => {}
             _ = core.shared.changed.notified() => { tokio::time::sleep(Duration::from_millis(100)).await; }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_index_in_the_old_format_stops_the_start_with_an_error_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        {
+            // What the previous engine left behind.
+            let db = sled::open(data.join("index")).unwrap();
+            db.open_tree("script_history").unwrap().insert(b"row", b"x").unwrap();
+            db.flush().unwrap();
+        }
+        let config = Config::parse(&format!(
+            "network=\"testnet4\"\ndata_dir=\"{}\"\nstatus_file=\"{}\"\n[node]\nrpc_url=\"http://127.0.0.1:1\"\nrpc_user=\"u\"\nrpc_password=\"p\"\n",
+            data.display(),
+            dir.path().join("status.json").display()
+        ))
+        .unwrap();
+        let error = Gateway::start(config).err().expect("refused at start");
+        assert!(error.to_string().contains("index format changed, rebuild the index"), "{error:#}");
+        let status: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("status.json")).unwrap()).unwrap();
+        assert_eq!(status["state"], "error");
+        assert_eq!(status["index_engine"], "compact-index 1");
+        assert!(status["error"].as_str().unwrap().contains("rebuild the index"));
+        // Nothing was deleted.
+        let db = sled::open(data.join("index")).unwrap();
+        assert_eq!(db.open_tree("script_history").unwrap().len(), 1);
     }
 }

@@ -1,7 +1,7 @@
 //! Block parsing by byte offsets, and hash helpers.
 //!
-//! Hash byte order: a `Hash` here is the internal digest order, the same order the index library
-//! and `calculate_tx_id` use. Node RPC and Electrum show hashes reversed; see [`to_display_hex`].
+//! Hash byte order: a `Hash` here is the internal digest order, the same order `calculate_tx_id`
+//! uses. Node RPC and Electrum show hashes reversed; see [`to_display_hex`].
 
 use anyhow::{Result, anyhow, bail};
 use blvm_protocol::block::calculate_tx_id;
@@ -39,6 +39,106 @@ pub fn from_display_hex(text: &str) -> Option<Hash> {
     let mut hash: Hash = bytes.try_into().ok()?;
     hash.reverse();
     Some(hash)
+}
+
+/// SHA-256 of a scriptPubKey, byte-reversed: the script hash in the form the Electrum protocol
+/// sends (its plain hex is the wire string). Rows and the watch registry use the same form.
+pub fn script_hash(script: &[u8]) -> Hash {
+    let digest = Sha256::digest(script);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out.reverse();
+    out
+}
+
+/// Outputs that can never be spent (a script starting with OP_RETURN) get no index row.
+pub fn is_unspendable(script: &[u8]) -> bool {
+    script.first() == Some(&0x6a)
+}
+
+/// What the index writes for one block: output script hashes (spendable outputs only),
+/// spent outpoints (coinbase inputs left out) and transaction ids.
+#[derive(Default)]
+pub struct BlockFacts {
+    pub scripts: Vec<Hash>,
+    pub spends: Vec<(Hash, u32)>,
+    pub txids: Vec<Hash>,
+}
+
+pub fn block_facts(parsed: &ParsedBlock) -> BlockFacts {
+    let mut facts = BlockFacts { txids: parsed.txids.clone(), ..BlockFacts::default() };
+    for tx in parsed.block.transactions.iter() {
+        for output in tx.outputs.iter() {
+            if !is_unspendable(&output.script_pubkey) {
+                facts.scripts.push(script_hash(&output.script_pubkey));
+            }
+        }
+        for input in tx.inputs.iter() {
+            if input.prevout.index != 0xffff_ffff {
+                facts.spends.push((input.prevout.hash, input.prevout.index));
+            }
+        }
+    }
+    facts
+}
+
+/// Inputs and outputs of one raw transaction, read straight from its bytes.
+pub struct TxIo {
+    /// Previous output of each input (all of them, a coinbase input included).
+    pub inputs: Vec<(Hash, u32)>,
+    /// Value and the script's byte range inside the transaction bytes, per output.
+    pub outputs: Vec<(i64, Range<usize>)>,
+}
+
+fn take<'a>(raw: &'a [u8], at: &mut usize, n: usize) -> Result<&'a [u8]> {
+    let end = at.checked_add(n).filter(|end| *end <= raw.len()).ok_or_else(|| anyhow!("transaction is cut short"))?;
+    let out = &raw[*at..end];
+    *at = end;
+    Ok(out)
+}
+
+fn varint(raw: &[u8], at: &mut usize) -> Result<usize> {
+    let (value, used) = decode_varint(raw.get(*at..).unwrap_or(&[])).map_err(|e| anyhow!("varint: {e}"))?;
+    *at += used;
+    usize::try_from(value).map_err(|_| anyhow!("length too large"))
+}
+
+/// Read the inputs and outputs of a raw transaction (witness form or not) without building a
+/// transaction object.
+pub fn scan_tx(raw: &[u8]) -> Result<TxIo> {
+    let mut at = 0usize;
+    take(raw, &mut at, 4)?;
+    let segwit = raw.get(4) == Some(&0) && raw.get(5).is_some_and(|flag| *flag != 0);
+    if segwit {
+        at = 6;
+    }
+    let n_in = varint(raw, &mut at)?;
+    if n_in > raw.len() {
+        bail!("bad input count");
+    }
+    let mut inputs = Vec::with_capacity(n_in);
+    for _ in 0..n_in {
+        let hash: Hash = take(raw, &mut at, 32)?.try_into().expect("32 bytes");
+        let index = u32::from_le_bytes(take(raw, &mut at, 4)?.try_into().expect("4 bytes"));
+        let script_len = varint(raw, &mut at)?;
+        take(raw, &mut at, script_len)?;
+        take(raw, &mut at, 4)?;
+        inputs.push((hash, index));
+    }
+    let n_out = varint(raw, &mut at)?;
+    if n_out > raw.len() {
+        bail!("bad output count");
+    }
+    let mut outputs = Vec::with_capacity(n_out);
+    for _ in 0..n_out {
+        let value = i64::from_le_bytes(take(raw, &mut at, 8)?.try_into().expect("8 bytes"));
+        let script_len = varint(raw, &mut at)?;
+        let start = at;
+        take(raw, &mut at, script_len)?;
+        outputs.push((value, start..at));
+    }
+    // The witness data and the lock time are not needed.
+    Ok(TxIo { inputs, outputs })
 }
 
 /// A block parsed from wire bytes, with where each transaction sits in those bytes.
@@ -159,6 +259,40 @@ mod tests {
         let (block, witnesses) =
             blvm_protocol::serialization::deserialize_block_with_witnesses(&raw).unwrap();
         assert_eq!(serialize_block_with_witnesses(&block, &witnesses, true), raw);
+    }
+
+    #[test]
+    fn scan_tx_agrees_with_the_full_parser_on_a_real_block() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/testnet4-block-5500.json")).unwrap();
+        let raw = hex::decode(fixture["raw"].as_str().unwrap()).unwrap();
+        let parsed = parse_block(&raw).unwrap();
+        let mut witness_seen = false;
+        for (range, tx) in parsed.ranges.iter().zip(parsed.block.transactions.iter()) {
+            let bytes = &raw[range.clone()];
+            witness_seen |= bytes.get(4) == Some(&0);
+            let io = scan_tx(bytes).unwrap();
+            let inputs: Vec<(Hash, u32)> = tx.inputs.iter().map(|i| (i.prevout.hash, i.prevout.index)).collect();
+            assert_eq!(io.inputs, inputs);
+            assert_eq!(io.outputs.len(), tx.outputs.len());
+            for ((value, script), output) in io.outputs.iter().zip(tx.outputs.iter()) {
+                assert_eq!(*value, output.value);
+                assert_eq!(&bytes[script.clone()], output.script_pubkey.as_slice());
+            }
+        }
+        assert!(witness_seen, "the fixture has witness transactions");
+        assert!(scan_tx(&raw[parsed.ranges[1].start..parsed.ranges[1].start + 30]).is_err());
+    }
+
+    #[test]
+    fn facts_skip_op_return_and_coinbase_inputs() {
+        let cb = tx(1, &[], &[(50, S0), (0, &[0x6a, 0x01, 0x02])]);
+        let spend = tx(2, &[([7; 32], 3)], &[(40, S1)]);
+        let raw = mk_block([0; 32], 1, vec![cb.clone(), spend.clone()]);
+        let facts = block_facts(&parse_block(&raw).unwrap());
+        assert_eq!(facts.scripts, vec![script_hash(S0), script_hash(S1)]);
+        assert_eq!(facts.spends, vec![([7; 32], 3)]);
+        assert_eq!(facts.txids, vec![txid(&cb), txid(&spend)]);
     }
 
     #[test]

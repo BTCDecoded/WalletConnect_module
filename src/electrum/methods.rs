@@ -3,8 +3,8 @@
 use super::protocol::{Params, RpcError};
 use super::session::{Session, Sub};
 use super::{
-    History, MAX_HEADERS, MAX_SUBSCRIPTIONS, blocking, guard_history_size, header_json,
-    history_too_large, index_err, merkle,
+    History, MAX_HEADERS, MAX_SUBSCRIPTIONS, blocking, header_json, history_too_large, index_err,
+    merkle,
 };
 use crate::block::{from_display_hex, header_hash, to_display_hex};
 use crate::status::VERSION;
@@ -92,36 +92,23 @@ pub async fn dispatch(s: &mut Session, method: &str, params: Value) -> Result<Va
         "mempool.get_fee_histogram" => Ok(json!([])),
         "blockchain.scripthash.get_history" => {
             let (hash, _) = scripthash(&p, 0)?;
-            Ok(read_history(s, hash).await?.full_json())
+            Ok(read_history(s, hash, true).await?.full_json())
         }
         "blockchain.scripthash.get_mempool" => {
             let (hash, _) = scripthash(&p, 0)?;
-            Ok(Value::Array(read_history(s, hash).await?.mempool_json()))
+            Ok(Value::Array(read_history(s, hash, true).await?.mempool_json()))
         }
         "blockchain.scripthash.get_balance" => {
             let (hash, _) = scripthash(&p, 0)?;
-            let chain = s.hub.chain.clone();
-            let max = s.hub.max_history;
-            let (confirmed, unconfirmed) = blocking(move || {
-                guard_history_size(&chain, &hash, max)?;
-                chain.balance(&hash).map_err(index_err)
-            })
-            .await?;
+            let (confirmed, unconfirmed) = s.hub.chain.balance(&hash).await.map_err(index_err)?;
             Ok(json!({"confirmed": confirmed, "unconfirmed": unconfirmed}))
         }
         "blockchain.scripthash.listunspent" => {
             let (hash, _) = scripthash(&p, 0)?;
-            let chain = s.hub.chain.clone();
-            let max = s.hub.max_history;
-            let list = blocking(move || {
-                guard_history_size(&chain, &hash, max)?;
-                let list = chain.unspent(&hash).map_err(index_err)?;
-                if list.len() > max {
-                    return Err(history_too_large());
-                }
-                Ok(list)
-            })
-            .await?;
+            let list = s.hub.chain.unspent(&hash).await.map_err(index_err)?;
+            if list.len() > s.hub.max_history {
+                return Err(history_too_large());
+            }
             Ok(Value::Array(
                 list.iter()
                     .map(|u| {
@@ -134,7 +121,11 @@ pub async fn dispatch(s: &mut Session, method: &str, params: Value) -> Result<Va
         "blockchain.scripthash.subscribe" => scripthash_subscribe(s, &p).await,
         "blockchain.scripthash.unsubscribe" => {
             let (hash, _) = scripthash(&p, 0)?;
-            Ok(json!(s.subs.remove(&hash).is_some()))
+            let removed = s.subs.remove(&hash).is_some();
+            if removed {
+                s.hub.chain.unwatch(&hash);
+            }
+            Ok(json!(removed))
         }
         "blockchain.transaction.get" => transaction_get(s, &p).await,
         "blockchain.transaction.broadcast" => transaction_broadcast(s, &p).await,
@@ -161,8 +152,7 @@ fn server_version(s: &mut Session, p: &Params) -> Result<Value, RpcError> {
 }
 
 async fn server_features(s: &Session) -> Result<Value, RpcError> {
-    let chain = s.hub.chain.clone();
-    let genesis = blocking(move || chain.header(0).map_err(index_err)).await?
+    let genesis = s.hub.chain.header(0).map_err(index_err)?
         .ok_or_else(|| RpcError::internal("the index has no genesis header yet"))?;
     Ok(json!({
         "genesis_hash": to_display_hex(&header_hash(&genesis)),
@@ -176,8 +166,7 @@ async fn server_features(s: &Session) -> Result<Value, RpcError> {
 }
 
 async fn headers_subscribe(s: &mut Session) -> Result<Value, RpcError> {
-    let chain = s.hub.chain.clone();
-    let (height, header) = blocking(move || chain.tip().map_err(index_err)).await?
+    let (height, header) = s.hub.chain.tip().map_err(index_err)?
         .ok_or_else(|| RpcError::internal("the index is empty"))?;
     s.headers_sub = true;
     Ok(header_json(height, &header))
@@ -244,10 +233,8 @@ async fn estimate_fee(s: &Session, p: &Params) -> Result<Value, RpcError> {
     }
 }
 
-async fn read_history(s: &Session, hash: Hash) -> Result<History, RpcError> {
-    let chain = s.hub.chain.clone();
-    let max = s.hub.max_history;
-    blocking(move || History::read(&chain, &hash, max)).await
+async fn read_history(s: &Session, hash: Hash, with_fees: bool) -> Result<History, RpcError> {
+    History::read(&s.hub.chain, &hash, s.hub.max_history, with_fees).await
 }
 
 async fn scripthash_subscribe(s: &mut Session, p: &Params) -> Result<Value, RpcError> {
@@ -255,7 +242,21 @@ async fn scripthash_subscribe(s: &mut Session, p: &Params) -> Result<Value, RpcE
     if !s.subs.contains_key(&hash) && s.subs.len() >= MAX_SUBSCRIPTIONS {
         return Err(RpcError::bad_request("too many subscriptions on this connection"));
     }
-    let status = read_history(s, hash).await?.status();
+    // The registry keeps the script's state and watches it for changes from here on: watch
+    // first, then read, so nothing between the two is missed.
+    let new = !s.subs.contains_key(&hash);
+    if new {
+        s.hub.chain.watch(&hash);
+    }
+    let status = match read_history(s, hash, false).await {
+        Ok(history) => history.status(),
+        Err(e) => {
+            if new {
+                s.hub.chain.unwatch(&hash);
+            }
+            return Err(e);
+        }
+    };
     s.subs.insert(hash, Sub { text, status: status.clone() });
     Ok(status.map_or(Value::Null, Value::String))
 }

@@ -17,8 +17,6 @@ name = "blvm_wallet_gateway"
 path = "src/lib.rs"
 
 [dependencies]
-blvm-wallet-index = { path = "../blvm-wallet-index" }
-blvm-node = { version = ">=0.1, <1", features = ["sled"] }
 blvm-protocol = { version = ">=0.1, <1" }
 
 sled = "0.34"
@@ -43,13 +41,7 @@ strip = true
 
 # Local monorepo: sibling paths override the version pins above.
 [patch.crates-io]
-quinn-proto = { git = "https://github.com/quinn-rs/quinn", tag = "quinn-proto-0.11.15" }
-blvm-node = { path = "../blvm-node" }
-blvm-sdk = { path = "../blvm-sdk" }
-blvm-sdk-macros = { path = "../blvm-sdk/crates/blvm-sdk-macros" }
 blvm-protocol = { path = "../blvm-protocol" }
 blvm-consensus = { path = "../blvm-consensus" }
 blvm-primitives = { path = "../blvm-primitives" }
 blvm-secp256k1 = { path = "../blvm-secp256k1" }
-blvm-spec-lock = { path = "../blvm-spec-lock" }
-blvm-muhash = { path = "../blvm-muhash" }

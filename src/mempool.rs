@@ -1,16 +1,18 @@
-//! Unconfirmed transactions: diff the node mempool, fetch what is new, index it.
+//! Unconfirmed transactions: diff the node mempool, fetch what is new, track it in memory.
 //!
-//! The index library stores the script rows of mempool transactions; this module keeps the raw
-//! bytes and the small facts the wallet protocol needs (fee, inputs, outputs) in memory.
+//! Nothing here is written to the database (rows that outlived a restart showed transactions
+//! that were gone). The tracker keeps the raw bytes and the small facts the wallet protocol
+//! needs: the outpoints each transaction spends, the value and script hash of each output. The
+//! fee is worked out lazily, only when a transaction is listed for a script.
+//!
+//! Change detection: a transaction that arrives or leaves marks the watched script hashes it
+//! pays or spends from (`watch.rs`) as changed; the caller emits them.
 
-use crate::block::{from_display_hex, parse_transaction, to_display_hex};
+use crate::block::{from_display_hex, parse_transaction, script_hash, to_display_hex};
 use crate::chain::Core;
 use crate::rpc::{MAX_BATCH, RpcError};
 use anyhow::{Result, anyhow};
 use blvm_protocol::{Hash, Transaction};
-use blvm_wallet_index::{
-    index_mempool_with, lookup_outpoint, remove_mempool_with, script_hash,
-};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -20,21 +22,19 @@ pub const MAX_RAW_BYTES: usize = 64 * 1024 * 1024;
 /// Fetch batches (of 10) run per refresh while transactions wait to be fetched. The RPC pacer
 /// still sets the real speed; this only bounds how long one refresh holds the sync loop.
 const FETCH_BATCHES: usize = 10;
-/// A transaction whose inputs cannot be resolved is indexed with fee 0 after this many tries.
-const MAX_ATTEMPTS: u8 = 3;
+/// A fee that cannot be worked out (an input is unknown) is retried this many times when the
+/// transaction is listed, then taken as 0.
+const MAX_FEE_TRIES: u8 = 3;
 
 pub struct Tracked {
     pub raw: Vec<u8>,
+    /// Outpoints it spends (coinbase-style inputs left out).
     pub ins: Vec<(Hash, u32)>,
     /// Value and script hash of each output.
     pub outs: Vec<(i64, Hash)>,
-    pub fee: u64,
-}
-
-struct Pending {
-    raw: Vec<u8>,
-    tx: Transaction,
-    attempts: u8,
+    /// Known once every input value was found; remembered then.
+    pub fee: Option<u64>,
+    fee_tries: u8,
 }
 
 #[derive(Default)]
@@ -42,8 +42,9 @@ pub struct MempoolState {
     pub txs: HashMap<Hash, Tracked>,
     /// Outpoint -> the tracked transaction that spends it.
     pub spent: HashMap<(Hash, u32), Hash>,
+    /// Script hash -> tracked transactions that pay it.
+    pub by_script: HashMap<Hash, Vec<Hash>>,
     raw_bytes: usize,
-    pending: HashMap<Hash, Pending>,
     /// Transactions the node said it does not have (or sent bytes that are not that transaction);
     /// forgotten when they leave its mempool. A transient node error is not recorded here.
     pub(crate) skipped: HashSet<Hash>,
@@ -53,68 +54,50 @@ pub struct MempoolState {
 
 impl MempoolState {
     pub fn is_empty(&self) -> bool {
-        self.txs.is_empty() && self.pending.is_empty()
+        self.txs.is_empty()
     }
 
     fn insert(&mut self, txid: Hash, tracked: Tracked) {
         for (prev, index) in tracked.ins.iter() {
             self.spent.insert((*prev, *index), txid);
         }
+        let mut paying: Vec<Hash> = tracked.outs.iter().map(|(_, owner)| *owner).collect();
+        paying.sort_unstable();
+        paying.dedup();
+        for owner in paying {
+            self.by_script.entry(owner).or_default().push(txid);
+        }
         self.raw_bytes += tracked.raw.len();
         self.txs.insert(txid, tracked);
     }
 
-    pub fn remove(&mut self, txid: &Hash) -> bool {
-        self.pending.remove(txid);
-        let Some(tracked) = self.txs.remove(txid) else {
-            return false;
-        };
+    /// Take a transaction out; returns it.
+    fn take(&mut self, txid: &Hash) -> Option<Tracked> {
+        let tracked = self.txs.remove(txid)?;
         for outpoint in &tracked.ins {
             if self.spent.get(outpoint) == Some(txid) {
                 self.spent.remove(outpoint);
             }
         }
-        self.raw_bytes = self.raw_bytes.saturating_sub(tracked.raw.len());
-        true
-    }
-
-    pub fn clear(&mut self) {
-        *self = Self::default();
-    }
-
-    /// Script hashes whose unconfirmed history changes when `txid` leaves the set, beyond the
-    /// rows the index holds for it: owners of the unconfirmed outputs it spends, and the outputs
-    /// of tracked children that lose their unconfirmed parent.
-    fn scripts_touched_by_removal(&self, txid: &Hash) -> Vec<Hash> {
-        let Some(tracked) = self.txs.get(txid) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for (prev, index) in &tracked.ins {
-            if let Some((_, owner)) = self.txs.get(prev).and_then(|p| p.outs.get(*index as usize)) {
-                out.push(*owner);
-            }
-        }
-        for index in 0..tracked.outs.len() {
-            if let Some(child) = self.spent.get(&(*txid, index as u32)).and_then(|c| self.txs.get(c)) {
-                out.extend(child.outs.iter().map(|(_, owner)| *owner));
-            }
-        }
-        out
-    }
-
-    /// Tracked transactions (not in `confirmed`) that spend an output of a transaction in
-    /// `confirmed`: `(txid, raw, fee)`.
-    fn children_of(&self, confirmed: &HashSet<Hash>) -> Vec<(Hash, Vec<u8>, u64)> {
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for ((prev, _), child) in &self.spent {
-            if confirmed.contains(prev) && !confirmed.contains(child) && seen.insert(*child) {
-                if let Some(tracked) = self.txs.get(child) {
-                    out.push((*child, tracked.raw.clone(), tracked.fee));
+        for (_, owner) in &tracked.outs {
+            if let Some(list) = self.by_script.get_mut(owner) {
+                list.retain(|t| t != txid);
+                if list.is_empty() {
+                    self.by_script.remove(owner);
                 }
             }
         }
+        self.raw_bytes = self.raw_bytes.saturating_sub(tracked.raw.len());
+        Some(tracked)
+    }
+
+    /// Tracked transactions that spend an output of `txid`.
+    fn children_of_tx(&self, txid: &Hash, outputs: usize) -> Vec<Hash> {
+        let mut out: Vec<Hash> = (0..outputs as u32)
+            .filter_map(|index| self.spent.get(&(*txid, index)).copied())
+            .collect();
+        out.sort_unstable();
+        out.dedup();
         out
     }
 
@@ -125,11 +108,8 @@ impl MempoolState {
             .is_some_and(|t| t.ins.iter().any(|(prev, _)| self.txs.contains_key(prev)))
     }
 
-    /// A block was indexed: its transactions are no longer unconfirmed.
-    pub fn on_block(&mut self, txids: &[Hash]) {
-        for txid in txids {
-            self.remove(txid);
-        }
+    pub fn clear(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -139,7 +119,36 @@ fn dedup(mut hashes: Vec<Hash>) -> Vec<Hash> {
     hashes
 }
 
-/// One refresh cycle. Returns the script hashes whose mempool picture changed.
+/// Watched scripts whose picture changes with this transaction: the watched scripts it pays and
+/// the owners of the watched outpoints it spends.
+fn touched(core: &Core, tracked: &Tracked) -> Vec<Hash> {
+    core.watch.affected(tracked.outs.iter().map(|(_, owner)| owner), tracked.ins.iter())
+}
+
+/// A transaction leaves the tracker (dropped by the node, or confirmed). Returns the watched
+/// scripts whose picture changes: its own, and those of the tracked children that lose their
+/// unconfirmed parent. Call with the mempool write lock held.
+fn forget(core: &Core, state: &mut MempoolState, txid: &Hash) -> Vec<Hash> {
+    let Some(outputs) = state.txs.get(txid).map(|t| t.outs.len()) else {
+        return Vec::new();
+    };
+    let mut changed = Vec::new();
+    for child in state.children_of_tx(txid, outputs) {
+        if let Some(tracked) = state.txs.get(&child) {
+            changed.extend(touched(core, tracked));
+        }
+    }
+    let Some(tracked) = state.take(txid) else {
+        return changed;
+    };
+    changed.extend(touched(core, &tracked));
+    for index in 0..tracked.outs.len() {
+        core.watch.remove_mempool_output(&(*txid, index as u32));
+    }
+    changed
+}
+
+/// One refresh cycle. Returns the watched script hashes whose mempool picture changed.
 pub async fn refresh(core: &Core) -> Result<Vec<Hash>> {
     let listing = match core.rpc.call("getrawmempool", json!([false])).await {
         Ok(Value::Array(items)) => items,
@@ -164,11 +173,8 @@ pub async fn refresh(core: &Core) -> Result<Vec<Hash>> {
             .copied()
             .collect();
         for txid in gone {
-            changed.extend(state.scripts_touched_by_removal(&txid));
-            changed.extend(remove_mempool_with(&*core.store, &txid)?);
-            state.remove(&txid);
+            changed.extend(forget(core, &mut state, &txid));
         }
-        state.pending.retain(|id, _| listed_set.contains(id));
         state.skipped.retain(|id| listed_set.contains(id));
     }
 
@@ -178,10 +184,7 @@ pub async fn refresh(core: &Core) -> Result<Vec<Hash>> {
             let mut state = core.mempool.write().unwrap_or_else(|p| p.into_inner());
             let (batch, more) = {
                 let mut wanted = listed.iter().filter(|id| {
-                    !state.txs.contains_key(*id)
-                        && !state.pending.contains_key(*id)
-                        && !state.skipped.contains(*id)
-                        && !tried.contains(*id)
+                    !state.txs.contains_key(*id) && !state.skipped.contains(*id) && !tried.contains(*id)
                 });
                 let batch: Vec<Hash> = wanted.by_ref().take(MAX_BATCH).copied().collect();
                 (batch, wanted.next().is_some())
@@ -199,32 +202,25 @@ pub async fn refresh(core: &Core) -> Result<Vec<Hash>> {
             .map(|id| ("getrawtransaction", json!([id, false])))
             .collect();
         let answers = core.rpc.batch(&calls).await.map_err(anyhow::Error::from)?;
-        {
-            let mut state = core.mempool.write().unwrap_or_else(|p| p.into_inner());
-            for (txid, answer) in to_fetch.iter().zip(answers) {
-                match answer {
-                    Ok(value) => match decode_answer(&value, txid) {
-                        Some((raw, tx)) => {
-                            state.pending.insert(*txid, Pending { raw, tx, attempts: 0 });
-                        }
-                        // Bytes that are not that transaction: do not ask again.
-                        None => {
-                            state.skipped.insert(*txid);
-                        }
-                    },
-                    // The node does not have it (any more).
-                    Err(e) if e.code == NOT_FOUND => {
+        let mut state = core.mempool.write().unwrap_or_else(|p| p.into_inner());
+        for (txid, answer) in to_fetch.iter().zip(answers) {
+            match answer {
+                Ok(value) => match decode_answer(&value, txid) {
+                    Some((raw, tx)) => changed.extend(track(core, &mut state, *txid, raw, &tx)),
+                    // Bytes that are not that transaction: do not ask again.
+                    None => {
                         state.skipped.insert(*txid);
                     }
-                    // Anything else may pass: it is asked for again in the next round or cycle.
-                    Err(_) => {}
+                },
+                // The node does not have it (any more).
+                Err(e) if e.code == NOT_FOUND => {
+                    state.skipped.insert(*txid);
                 }
+                // Anything else may pass: it is asked for again in the next round or cycle.
+                Err(_) => {}
             }
         }
-        changed.extend(resolve_pending(core)?);
     }
-
-    changed.extend(resolve_pending(core)?);
     Ok(dedup(changed))
 }
 
@@ -238,14 +234,11 @@ fn decode_answer(value: &Value, txid: &Hash) -> Option<(Vec<u8>, Transaction)> {
     (id == *txid).then_some((raw, tx))
 }
 
-/// Fetch one transaction the node has just accepted (after a broadcast) and index it at once.
-/// Returns the script hashes whose history changed. Quiet when the node does not have it.
+/// Fetch one transaction the node has just accepted (after a broadcast) and track it at once.
+/// Returns the watched script hashes whose history changed. Quiet when the node does not have it.
 pub async fn fetch_now(core: &Core, txid: &Hash) -> Result<Vec<Hash>> {
-    {
-        let state = core.mempool.read().unwrap_or_else(|p| p.into_inner());
-        if state.txs.contains_key(txid) || state.pending.contains_key(txid) {
-            return Ok(Vec::new());
-        }
+    if core.mempool.read().unwrap_or_else(|p| p.into_inner()).txs.contains_key(txid) {
+        return Ok(Vec::new());
     }
     let answer = match core.rpc.call("getrawtransaction", json!([to_display_hex(txid), false])).await {
         Ok(value) => value,
@@ -255,143 +248,139 @@ pub async fn fetch_now(core: &Core, txid: &Hash) -> Result<Vec<Hash>> {
     let Some((raw, tx)) = decode_answer(&answer, txid) else {
         return Ok(Vec::new());
     };
-    core.mempool
-        .write()
-        .unwrap_or_else(|p| p.into_inner())
-        .pending
-        .insert(*txid, Pending { raw, tx, attempts: 0 });
-    Ok(dedup(resolve_pending(core)?))
+    let mut state = core.mempool.write().unwrap_or_else(|p| p.into_inner());
+    Ok(dedup(track(core, &mut state, *txid, raw, &tx)))
 }
 
-/// A block was indexed. Its transactions are no longer unconfirmed; tracked transactions that
-/// spend its outputs are indexed again, because the owner of such an output has a script row for
-/// the spend only now that the output is confirmed. Returns the script hashes that changed
-/// (the children's scripts, the owners of the outputs they spend).
-pub fn after_block(core: &Core, txids: &[Hash]) -> Result<Vec<Hash>> {
+/// A block was indexed. Its transactions are no longer unconfirmed. Tracked transactions that
+/// spend its outputs stay, but they lose their "unconfirmed input" marker, which changes what
+/// the scripts they touch list. Returns the watched script hashes that changed that way.
+pub fn after_block(core: &Core, txids: &[Hash]) -> Vec<Hash> {
     let confirmed: HashSet<Hash> = txids.iter().copied().collect();
-    let children = {
-        let mut state = core.mempool.write().unwrap_or_else(|p| p.into_inner());
-        let children = state.children_of(&confirmed);
-        state.on_block(txids);
-        children
-    };
-    let mut changed = Vec::new();
-    for (_, raw, fee) in children {
-        let Ok((tx, _)) = parse_transaction(&raw) else {
-            continue;
-        };
-        changed.extend(index_mempool_with(&*core.store, &tx, fee)?);
-    }
-    Ok(dedup(changed))
-}
-
-/// Compute fees for pending transactions (parents first) and index them.
-fn resolve_pending(core: &Core) -> Result<Vec<Hash>> {
     let mut state = core.mempool.write().unwrap_or_else(|p| p.into_inner());
     let mut changed = Vec::new();
-    loop {
-        let ids: Vec<Hash> = state.pending.keys().copied().collect();
-        let mut progress = false;
-        for txid in ids {
-            let Some(fee) = fee_of(core, &state, &state.pending[&txid].tx)? else {
-                continue;
-            };
-            let Some(pending) = state.pending.remove(&txid) else {
-                continue;
-            };
-            changed.extend(track(core, &mut state, txid, pending, fee)?);
-            progress = true;
-        }
-        if !progress {
-            break;
+    // Children first: while the parents' outputs and spends are still known.
+    let mut children: HashSet<Hash> = HashSet::new();
+    for ((prev, _), child) in &state.spent {
+        if confirmed.contains(prev) && !confirmed.contains(child) {
+            children.insert(*child);
         }
     }
-    // What is still unresolved gets another chance next cycle, then goes in with fee 0.
-    let stuck: Vec<Hash> = state.pending.keys().copied().collect();
-    for txid in stuck {
-        let give_up = {
-            let pending = state.pending.get_mut(&txid).expect("listed above");
-            pending.attempts += 1;
-            pending.attempts >= MAX_ATTEMPTS
+    for child in children {
+        if let Some(tracked) = state.txs.get(&child) {
+            changed.extend(touched(core, tracked));
+        }
+    }
+    for txid in txids {
+        if let Some(tracked) = state.take(txid) {
+            for index in 0..tracked.outs.len() {
+                core.watch.remove_mempool_output(&(*txid, index as u32));
+            }
+        }
+    }
+    dedup(changed)
+}
+
+/// Fee in satoshis, worked out on demand and remembered. A parent that is tracked gives its
+/// output value at once; any other input is looked up through the index and its block. When an
+/// input cannot be found the answer is 0 for now, and after [`MAX_FEE_TRIES`] listings 0 for good.
+pub async fn fee_of(core: &Core, txid: &Hash) -> u64 {
+    let (ins, total_out, known) = {
+        let state = core.mempool.read().unwrap_or_else(|p| p.into_inner());
+        let Some(tracked) = state.txs.get(txid) else {
+            return 0;
         };
-        if give_up {
-            if let Some(pending) = state.pending.remove(&txid) {
-                changed.extend(track(core, &mut state, txid, pending, 0)?);
+        if let Some(fee) = tracked.fee {
+            return fee;
+        }
+        let mut known = 0i64;
+        let mut unknown = Vec::new();
+        for (prev, index) in &tracked.ins {
+            match state.txs.get(prev) {
+                Some(parent) => match parent.outs.get(*index as usize) {
+                    Some((value, _)) => known += value,
+                    None => unknown.push((*prev, u32::MAX)),
+                },
+                None => unknown.push((*prev, *index)),
+            }
+        }
+        (unknown, tracked.outs.iter().map(|(value, _)| value).sum::<i64>(), known)
+    };
+    let mut total_in = known;
+    let mut complete = true;
+    for (prev, index) in ins {
+        match core.output_value(&prev, index).await {
+            Ok(Some(value)) => total_in += value,
+            // A transient node error or an unknown input: not remembered as a failure of the
+            // transaction, only counted.
+            _ => {
+                complete = false;
+                break;
             }
         }
     }
-    Ok(changed)
-}
-
-/// Fee in satoshis when every input value is known; `None` while a parent is unknown.
-fn fee_of(core: &Core, state: &MempoolState, tx: &Transaction) -> Result<Option<u64>> {
-    let mut total_in: i64 = 0;
-    for input in tx.inputs.iter() {
-        if input.prevout.index == 0xffff_ffff {
-            return Ok(Some(0));
-        }
-        let (prev, index) = (input.prevout.hash, input.prevout.index);
-        if let Some(parent) = state.txs.get(&prev) {
-            match parent.outs.get(index as usize) {
-                Some((value, _)) => total_in += value,
-                None => return Ok(None),
-            }
-        } else if let Some(info) = lookup_outpoint(&*core.store, &prev, index)? {
-            total_in += info.value;
-        } else {
-            return Ok(None);
-        }
+    let mut state = core.mempool.write().unwrap_or_else(|p| p.into_inner());
+    let Some(tracked) = state.txs.get_mut(txid) else {
+        return 0;
+    };
+    if complete {
+        let fee = (total_in - total_out).max(0) as u64;
+        tracked.fee = Some(fee);
+        return fee;
     }
-    let total_out: i64 = tx.outputs.iter().map(|o| o.value).sum();
-    Ok(Some((total_in - total_out).max(0) as u64))
+    tracked.fee_tries += 1;
+    if tracked.fee_tries >= MAX_FEE_TRIES {
+        tracked.fee = Some(0);
+    }
+    0
 }
 
-fn track(
-    core: &Core,
-    state: &mut MempoolState,
-    txid: Hash,
-    pending: Pending,
-    fee: u64,
-) -> Result<Vec<Hash>> {
-    if state.txs.len() >= MAX_TRACKED || state.raw_bytes + pending.raw.len() > MAX_RAW_BYTES {
+/// Track one fetched transaction. Returns the watched scripts whose picture changed.
+/// Call with the mempool write lock held.
+fn track(core: &Core, state: &mut MempoolState, txid: Hash, raw: Vec<u8>, tx: &Transaction) -> Vec<Hash> {
+    if state.txs.contains_key(&txid) {
+        return Vec::new();
+    }
+    if state.txs.len() >= MAX_TRACKED || state.raw_bytes + raw.len() > MAX_RAW_BYTES {
         state.skipped.insert(txid);
-        return Ok(Vec::new());
+        return Vec::new();
     }
-    let tx = &pending.tx;
-    let mut changed = index_mempool_with(&*core.store, tx, fee)?;
     let ins: Vec<(Hash, u32)> = tx
         .inputs
         .iter()
         .filter(|i| i.prevout.index != 0xffff_ffff)
         .map(|i| (i.prevout.hash, i.prevout.index))
         .collect();
-    // The library records spends of confirmed outputs only; a spend of a mempool output still
-    // changes the history of the script that owns that output.
-    for (prev, index) in &ins {
-        if let Some((_, sh)) = state.txs.get(prev).and_then(|p| p.outs.get(*index as usize)) {
-            changed.push(*sh);
-        }
-    }
-    let outs = tx
+    let outs: Vec<(i64, Hash)> = tx
         .outputs
         .iter()
         .map(|o| (o.value, script_hash(&o.script_pubkey)))
         .collect();
-    state.insert(
-        txid,
-        Tracked {
-            raw: pending.raw,
-            ins,
-            outs,
-            fee,
-        },
-    );
-    Ok(changed)
+    state.insert(txid, Tracked { raw, ins, outs, fee: None, fee_tries: 0 });
+    let tracked = &state.txs[&txid];
+    // Inserted first, registered and checked after: a reader that sees the watch sees the tx.
+    for (index, (_, owner)) in tracked.outs.iter().enumerate() {
+        core.watch.add_mempool_output(owner, (txid, index as u32));
+    }
+    let mut changed = touched(core, tracked);
+    // A child that was tracked before its parent is now marked as having an unconfirmed input.
+    for child in state.children_of_tx(&txid, tracked.outs.len()) {
+        if let Some(child) = state.txs.get(&child) {
+            changed.extend(touched(core, child));
+        }
+    }
+    changed
 }
 
-/// Drop everything (after a reorg); the next refresh refills it.
-pub fn reset(core: &Core) -> Result<Vec<Hash>> {
-    let changed = blvm_wallet_index::clear_mempool_with(&*core.store)?;
-    core.mempool.write().unwrap_or_else(|p| p.into_inner()).clear();
-    Ok(changed)
+/// Drop everything (after a reorg or at start); the next refresh refills it. Returns the
+/// watched script hashes the tracked transactions touched.
+pub fn reset(core: &Core) -> Vec<Hash> {
+    let mut state = core.mempool.write().unwrap_or_else(|p| p.into_inner());
+    let mut changed = Vec::new();
+    for tracked in state.txs.values() {
+        changed.extend(touched(core, tracked));
+    }
+    state.clear();
+    core.watch.clear_mempool_outputs();
+    dedup(changed)
 }

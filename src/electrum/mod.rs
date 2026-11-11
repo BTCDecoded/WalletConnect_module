@@ -1,7 +1,7 @@
 //! The Electrum protocol 1.4 over plain TCP: newline-delimited JSON-RPC 2.0.
 //!
 //! Script hashes arrive and leave as 64 hex characters, which is `hex::encode` of the index
-//! library's byte-reversed `sha256(scriptPubKey)` (see `chain.rs`); transaction ids and merkle
+//! byte-reversed `sha256(scriptPubKey)` (see `chain.rs`); transaction ids and merkle
 //! branch hashes use the display (reversed) hex. Nothing here logs addresses, script hashes,
 //! transaction ids, request bodies or peer addresses.
 
@@ -90,7 +90,7 @@ impl Hub {
         max_history: usize,
     ) -> Arc<Hub> {
         Arc::new(Hub {
-            chain,
+            chain: chain.with_max_history(max_history),
             shared,
             max_clients,
             registry: Mutex::new(Registry { next_id: 1, clients: Vec::new() }),
@@ -199,11 +199,14 @@ impl Hub {
     }
 }
 
-pub fn index_err(_: anyhow::Error) -> RpcError {
+pub fn index_err(e: anyhow::Error) -> RpcError {
+    if e.downcast_ref::<crate::chain::HistoryTooLarge>().is_some() {
+        return history_too_large();
+    }
     RpcError::internal("index read failed")
 }
 
-/// Run a blocking index read off the async runtime.
+/// Run a blocking read or CPU-heavy job off the async runtime.
 pub async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, RpcError> + Send + 'static,
 ) -> Result<T, RpcError> {
@@ -224,34 +227,31 @@ pub struct History {
     pub mempool: Vec<(String, i64, u64)>,
 }
 
-/// Refuse a script whose history is larger than `max_entries` before reading it. The row count
-/// is checked first (cheap, bounded), the exact entry count after the read.
-pub fn guard_history_size(chain: &Chain, script_hash: &Hash, max_entries: usize) -> Result<(), RpcError> {
-    // A transaction can create or spend several outputs of one script, so rows outnumber
-    // entries; allow a margin before the exact check.
-    if chain.script_rows_exceed(script_hash, max_entries.saturating_mul(4)).map_err(index_err)? {
-        return Err(history_too_large());
-    }
-    Ok(())
-}
-
 pub fn history_too_large() -> RpcError {
     RpcError::bad_request("history too large")
 }
 
 impl History {
-    pub fn read(chain: &Chain, script_hash: &Hash, max_entries: usize) -> Result<History, RpcError> {
-        guard_history_size(chain, script_hash, max_entries)?;
-        let confirmed: Vec<(String, u64)> = chain
-            .confirmed_history(script_hash)
-            .map_err(index_err)?
+    /// Read the history of a script. A script with more than `max_entries` entries (or one that
+    /// is paid at too many heights to look at) is refused with "history too large" without
+    /// fetching thousands of blocks. Fees are worked out only when `with_fees` is set (listing
+    /// calls); a status hash does not need them.
+    pub async fn read(
+        chain: &Chain,
+        script_hash: &Hash,
+        max_entries: usize,
+        with_fees: bool,
+    ) -> Result<History, RpcError> {
+        let view = chain.view(script_hash, with_fees).await.map_err(index_err)?;
+        let confirmed: Vec<(String, u64)> = view
+            .state
+            .history
             .iter()
             .map(|h| (to_display_hex(&h.txid), h.height))
             .collect();
         let known: HashSet<&str> = confirmed.iter().map(|(t, _)| t.as_str()).collect();
-        let mut mempool: Vec<(String, i64, u64)> = chain
-            .mempool_entries(script_hash)
-            .map_err(index_err)?
+        let mut mempool: Vec<(String, i64, u64)> = view
+            .mempool
             .iter()
             .map(|e| (to_display_hex(&e.txid), if e.has_unconfirmed_inputs { -1 } else { 0 }, e.fee))
             // A block can land between the two reads: do not list a transaction twice.
@@ -304,9 +304,9 @@ mod tests {
     #[test]
     fn scripthash_vector_from_the_protocol_documentation() {
         let script = hex::decode("76a91462e907b15cbf27d5425399ebf6f0fb50ebb88f1888ac").unwrap();
-        // The library returns the byte-reversed digest; its plain hex is the wire form.
+        // The byte-reversed digest; its plain hex is the wire form.
         assert_eq!(
-            hex::encode(blvm_wallet_index::script_hash(&script)),
+            hex::encode(crate::block::script_hash(&script)),
             "8b01df4e368ea28f8dc0423bcf7a4923e3a12d307c875e47a0cfbf90b5c39161"
         );
     }

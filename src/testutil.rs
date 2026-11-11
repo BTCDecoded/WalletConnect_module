@@ -20,7 +20,7 @@ pub const S2: &[u8] = &[0x53];
 pub const S3: &[u8] = &[0x54];
 
 pub fn sh(script: &[u8]) -> Hash {
-    blvm_wallet_index::script_hash(script)
+    crate::block::script_hash(script)
 }
 
 pub fn tx(lock_time: u64, spends: &[(Hash, u32)], outputs: &[(i64, &[u8])]) -> Transaction {

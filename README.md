@@ -1,8 +1,8 @@
 # blvm-wallet-gateway
 
 A small service that lets existing wallets (Sparrow, Electrum, BlueWallet) use your own node.
-It reads the node only through its normal JSON-RPC over HTTP, keeps an address index
-(`blvm-wallet-index`, in a sled database) and serves the Electrum protocol to wallets.
+It reads the node only through its normal JSON-RPC over HTTP, keeps a compact address index
+(tiny rows in a sled database) and serves the Electrum protocol to wallets.
 The console starts and supervises it. It runs on a Raspberry Pi.
 
 **No keys.** It never creates wallets and never touches private keys, seeds or signing.
@@ -28,12 +28,33 @@ Logs and the status file hold no addresses, script hashes, transaction ids or cr
     # serve_during_node_sync = false           # true: serve wallets while the node is still in initial block download (testing)
     [index]
     # cache_mb = 128                           # database page cache in MiB, 8 to 4096
+    # block_cache_mb = 64                      # raw blocks kept in memory for wallet questions, 4 to 4096
+
+## The index
+
+Compact, in the style of electrs. The database holds only tiny rows (all numbers big-endian):
+`H`+height -> 80-byte header; `F`+script hash[..8]+height ("a script was paid at this height");
+`S`+spent txid[..8]+vout+height ("this outpoint was spent at this height"); `T`+txid[..8]+height
+("a transaction is in the block at this height"); and a schema marker (`compact-1`) and the tip.
+No values, scripts or full hashes are stored, and outputs that start with OP_RETURN get no row.
+When a wallet asks about a script the gateway takes the candidate heights from the rows, reads
+those blocks from the node (`getblock <hash> 0`, kept in a bytes-capped cache) and checks the full
+script hash and the exact spent outpoint there. Rows of blocks a reorganisation dropped may stay:
+they are only false candidates. Unconfirmed transactions live in memory only (nothing about them is
+stored, so a restart cannot show a transaction that is gone). Resolved states are cached only for
+script hashes some wallet has subscribed to; a block, a mempool transaction or a rollback that
+touches a watched script (an output paying it, an input spending one of its outpoints) is reported
+to the subscribers.
+
+A data folder in another format (the earlier engine's, or an unknown marker) is refused at start:
+`state` is `error` in the status file with "index format changed, rebuild the index", and the
+process exits. Nothing is deleted: stop, delete `data_dir/index`, start.
 
 ## Status file
 
 JSON, rewritten atomically every 2 s and on state change: `state` (`starting`, `syncing`, `ready`,
 `node_unreachable`, `error`), `node` (`reachable`, `height`, `syncing`), `index` (height, `pct`,
-`blocks_per_s`, `eta_s`, `db_bytes`) and `electrum`. Wallets are accepted only when the index has
+`blocks_per_s`, `eta_s`, `db_bytes`) and `electrum`; `index_engine` is `compact-index 1`. Wallets are accepted only when the index has
 reached the node tip and the node itself is not in initial block download (`node.syncing`; the
 index state is `waiting_for_node` while it is). A fatal index error (it no longer matches the node,
 or a reorganization deeper than 1000 blocks) sets `state` to `error`, closes the Electrum port and
@@ -41,9 +62,10 @@ drops the clients: stop, delete `data_dir/index`, start. An unreachable node onl
 
 ## Limits
 
-Per script hash the server answers at most 20 000 history entries (confirmed plus unconfirmed);
-above that `get_history`, `get_mempool`, `listunspent`, `get_balance` and `subscribe` answer
-"history too large". A batch holds at most 100 requests. `sendrawtransaction` is sent once and never
+Per script hash the server answers at most 20 000 history entries (confirmed plus unconfirmed), and
+only for a script paid at no more than 5000 heights; above that `get_history`, `get_mempool`,
+`listunspent`, `get_balance` and `subscribe` answer "history too large" (the height limit is checked
+before any block is fetched). A batch holds at most 100 requests. `sendrawtransaction` is sent once and never
 repeated automatically. A single `server.version` string of the form `1.4` or `1.4.x` is accepted.
 `rpc_url` must not contain `user:password@`.
 
