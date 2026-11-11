@@ -203,7 +203,16 @@ pub fn index_err(e: anyhow::Error) -> RpcError {
     if e.downcast_ref::<crate::chain::HistoryTooLarge>().is_some() {
         return history_too_large();
     }
-    RpcError::internal("index read failed")
+    chain_err(&e, "index read failed")
+}
+
+/// An error of a read that goes to the node: a session over its block-read budget gets a plain
+/// refusal (the connection stays), anything else the given internal error.
+pub fn chain_err(e: &anyhow::Error, fallback: &'static str) -> RpcError {
+    if e.is::<crate::chain::FetchBudgetExceeded>() {
+        return RpcError::bad_request("too many block reads; slow down");
+    }
+    RpcError::internal(fallback)
 }
 
 /// Run a blocking read or CPU-heavy job off the async runtime.

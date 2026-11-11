@@ -116,7 +116,8 @@ pub fn scan_tx(raw: &[u8]) -> Result<TxIo> {
     if n_in > raw.len() {
         bail!("bad input count");
     }
-    let mut inputs = Vec::with_capacity(n_in);
+    // Every input takes at least 41 bytes: do not reserve more than the rest can hold.
+    let mut inputs = Vec::with_capacity(n_in.min(raw.len().saturating_sub(at) / 41));
     for _ in 0..n_in {
         let hash: Hash = take(raw, &mut at, 32)?.try_into().expect("32 bytes");
         let index = u32::from_le_bytes(take(raw, &mut at, 4)?.try_into().expect("4 bytes"));
@@ -129,7 +130,8 @@ pub fn scan_tx(raw: &[u8]) -> Result<TxIo> {
     if n_out > raw.len() {
         bail!("bad output count");
     }
-    let mut outputs = Vec::with_capacity(n_out);
+    // Every output takes at least 9 bytes.
+    let mut outputs = Vec::with_capacity(n_out.min(raw.len().saturating_sub(at) / 9));
     for _ in 0..n_out {
         let value = i64::from_le_bytes(take(raw, &mut at, 8)?.try_into().expect("8 bytes"));
         let script_len = varint(raw, &mut at)?;
@@ -170,9 +172,11 @@ pub fn parse_block(raw: &[u8]) -> Result<ParsedBlock> {
         bail!("bad transaction count");
     }
     let mut offset = 80 + used;
-    let mut transactions = Vec::with_capacity(count as usize);
-    let mut ranges = Vec::with_capacity(count as usize);
-    let mut txids = Vec::with_capacity(count as usize);
+    // A transaction takes at least 60 bytes: do not reserve more than the rest can hold.
+    let reserve = (count as usize).min((raw.len() - offset) / 60);
+    let mut transactions = Vec::with_capacity(reserve);
+    let mut ranges = Vec::with_capacity(reserve);
+    let mut txids = Vec::with_capacity(reserve);
     for _ in 0..count {
         let (tx, consumed) = deserialize_transaction_with_offset(&raw[offset..])
             .map_err(|e| anyhow!("transaction: {e}"))?;

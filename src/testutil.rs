@@ -107,6 +107,13 @@ pub struct FakeNode {
     pub ibd: Mutex<Option<bool>>,
     /// Yield to the scheduler before answering, so concurrent callers interleave.
     pub slow: AtomicBool,
+    /// Called (once per call, before the answer) when a `getblock` arrives: lets a test make a
+    /// block land or the chain change in the middle of a resolution.
+    pub on_getblock: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    /// Milliseconds a single `getblock` request waits before it is answered.
+    pub getblock_delay_ms: std::sync::atomic::AtomicU64,
+    /// When set, every `getblock` answers with these bytes whatever hash was asked for.
+    pub getblock_override: Mutex<Option<Vec<u8>>>,
 }
 
 impl FakeNode {
@@ -144,6 +151,11 @@ impl FakeNode {
         let method = request["method"].as_str().unwrap_or("").to_string();
         self.methods.lock().unwrap().push(method.clone());
         let params = &request["params"];
+        if method == "getblock" {
+            if let Some(hook) = self.on_getblock.lock().unwrap().as_mut() {
+                hook();
+            }
+        }
         let ok = |result: Value| json!({"jsonrpc":"2.0","result":result,"id":id});
         let err = |code: i64, message: &str| {
             json!({"jsonrpc":"2.0","error":{"code":code,"message":message},"id":id})
@@ -168,6 +180,9 @@ impl FakeNode {
                 None => err(-5, "Block not found"),
             },
             "getblock" => {
+                if let Some(raw) = self.getblock_override.lock().unwrap().as_ref() {
+                    return ok(json!(hex::encode(raw)));
+                }
                 let wanted = params[0].as_str().and_then(from_display_hex);
                 let stale = self.stale.lock().unwrap();
                 let found = chain
@@ -233,6 +248,10 @@ impl Transport for Arc<FakeNode> {
                 self.methods.lock().unwrap().push(call.to_string());
                 return Err(TransportError::Io("connection reset".into()));
             }
+        }
+        let delay = self.getblock_delay_ms.load(Ordering::Relaxed);
+        if delay > 0 && request.get("method").and_then(Value::as_str) == Some("getblock") {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
         }
         let answer = match &request {
             Value::Array(items) => Value::Array(items.iter().map(|r| self.handle(r)).collect()),

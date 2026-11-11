@@ -216,13 +216,13 @@ impl SledStore {
         self.heights(&prefix, limit)
     }
 
-    /// Heights (ascending) where an outpoint with this txid prefix and index was spent.
-    pub fn spend_heights(&self, txid: &Hash, vout: u32) -> Result<Vec<u32>> {
+    /// Heights (ascending) where an outpoint with this txid prefix and index was spent; at most `limit`.
+    pub fn spend_heights(&self, txid: &Hash, vout: u32, limit: usize) -> Result<Vec<u32>> {
         let mut prefix = [0u8; 13];
         prefix[0] = b'S';
         prefix[1..9].copy_from_slice(&txid[..8]);
         prefix[9..].copy_from_slice(&vout.to_be_bytes());
-        self.heights(&prefix, usize::MAX)
+        self.heights(&prefix, limit)
     }
 
     /// Heights (ascending) of blocks that hold a transaction with this txid prefix; at most `limit`.
@@ -280,8 +280,8 @@ mod tests {
         assert_eq!(store.script_heights(&a, 10).unwrap(), vec![5, 7]);
         assert_eq!(store.script_heights(&a, 1).unwrap(), vec![5]);
         assert_eq!(store.script_heights(&b, 10).unwrap(), vec![5]);
-        assert_eq!(store.spend_heights(&t, 1).unwrap(), vec![5, 7]);
-        assert_eq!(store.spend_heights(&t, 2).unwrap(), vec![7]);
+        assert_eq!(store.spend_heights(&t, 1, usize::MAX).unwrap(), vec![5, 7]);
+        assert_eq!(store.spend_heights(&t, 2, usize::MAX).unwrap(), vec![7]);
         assert_eq!(store.tx_heights(&t, 10).unwrap(), vec![5]);
         assert_eq!(store.header(5).unwrap(), Some(header));
         assert_eq!(store.tip().unwrap(), Some((7, header)));

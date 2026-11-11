@@ -3,7 +3,7 @@
 use super::protocol::{Params, RpcError};
 use super::session::{Session, Sub};
 use super::{
-    History, MAX_HEADERS, MAX_SUBSCRIPTIONS, blocking, header_json, history_too_large, index_err,
+    History, MAX_HEADERS, MAX_SUBSCRIPTIONS, blocking, header_json, chain_err, history_too_large, index_err,
     merkle,
 };
 use crate::block::{from_display_hex, header_hash, to_display_hex};
@@ -271,7 +271,7 @@ async fn transaction_get(s: &Session, p: &Params) -> Result<Value, RpcError> {
     match s.hub.chain.raw_transaction(&txid).await {
         Ok(Some(raw)) => Ok(json!(hex::encode(raw))),
         Ok(None) => Err(RpcError::bad_request("no such mempool or blockchain transaction")),
-        Err(_) => Err(RpcError::internal("the node or the index could not provide the transaction")),
+        Err(e) => Err(chain_err(&e, "the node or the index could not provide the transaction")),
     }
 }
 
@@ -292,7 +292,7 @@ async fn block_txids(s: &Session, height: u64) -> Result<Vec<Hash>, RpcError> {
     match s.hub.chain.block_txids(height).await {
         Ok(Some(txids)) if !txids.is_empty() => Ok(txids),
         Ok(_) => Err(RpcError::bad_request(format!("no block with transactions at height {height}"))),
-        Err(_) => Err(RpcError::internal("the node or the index could not provide the block")),
+        Err(e) => Err(chain_err(&e, "the node or the index could not provide the block")),
     }
 }
 

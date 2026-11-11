@@ -432,6 +432,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stop_ends_a_request_that_is_still_running() {
+        let r = rig(extend([0; 32], 0, 6, 0));
+        r.syncer.step(true, false).await.unwrap();
+        r.syncer.step(false, false).await.unwrap();
+        let (server, addr) = serve_on(&r, Scope::Device, 4, None).await;
+        wait_listening(&r.shared).await;
+        let mut c = Client::connect(addr).await;
+        assert_eq!(c.call("server.ping", json!([])).await["result"], Value::Null);
+        // A history request that needs five slow block reads.
+        r.node.getblock_delay_ms.store(3000, std::sync::atomic::Ordering::Relaxed);
+        let request = json!({"jsonrpc": "2.0", "id": 9, "method": "blockchain.scripthash.get_history",
+                             "params": [hex::encode(sh(S0))]});
+        c.writer.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        server.stop().await;
+        let line = tokio::time::timeout(Duration::from_millis(1500), c.line()).await.expect("closed in time");
+        assert!(line.is_none(), "no answer is sent after the stop");
+    }
+
+    #[tokio::test]
     async fn refuses_outside_the_scope_and_holds_max_clients() {
         let r = rig(extend([0; 32], 0, 3, 0));
         r.syncer.step(true, false).await.unwrap();

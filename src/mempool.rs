@@ -25,6 +25,8 @@ const FETCH_BATCHES: usize = 10;
 /// A fee that cannot be worked out (an input is unknown) is retried this many times when the
 /// transaction is listed, then taken as 0.
 const MAX_FEE_TRIES: u8 = 3;
+/// Most inputs of one transaction looked up in blocks per call; above that the fee is reported as 0.
+const MAX_FEE_LOOKUPS: usize = 50;
 
 pub struct Tracked {
     pub raw: Vec<u8>,
@@ -306,11 +308,16 @@ pub async fn fee_of(core: &Core, txid: &Hash) -> u64 {
         }
         (unknown, tracked.outs.iter().map(|(value, _)| value).sum::<i64>(), known)
     };
+    if ins.len() > MAX_FEE_LOOKUPS {
+        return 0;
+    }
     let mut total_in = known;
     let mut complete = true;
     for (prev, index) in ins {
         match core.output_value(&prev, index).await {
             Ok(Some(value)) => total_in += value,
+            // The session used up its block reads: not the transaction's fault, try again later.
+            Err(e) if e.is::<crate::chain::FetchBudgetExceeded>() => return 0,
             // A transient node error or an unknown input: not remembered as a failure of the
             // transaction, only counted.
             _ => {

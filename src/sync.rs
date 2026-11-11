@@ -385,6 +385,9 @@ impl Syncer {
             }
             top = low - 1;
         };
+        // Bump the generation before the rows go, so a resolution that sees a vanished header
+        // is repeated by its caller; the full invalidation below follows.
+        core.watch.invalidate(&[]);
         core.store.rollback_to(fork)?;
         mempool::reset(core);
         core.forget_blocks();
@@ -1058,14 +1061,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_missing_block_is_no_such_transaction() {
+    async fn a_node_without_the_block_is_an_error_never_no_such_transaction() {
         let r = synced(4).await;
         let id = coinbase_of(&r, 3);
         r.node.forced.lock().unwrap().insert("getblock".into(), (-32603, "internal".into()));
         let error = r.chain.raw_transaction(&id).await.unwrap_err();
         assert_eq!(error.to_string(), "node error");
         r.node.forced.lock().unwrap().insert("getblock".into(), (-5, "Block not found".into()));
-        assert_eq!(r.chain.raw_transaction(&id).await.unwrap(), None);
+        // The index knows the block, so the node lacking it is a failure, not an answer.
+        assert!(r.chain.raw_transaction(&id).await.is_err());
         r.node.forced.lock().unwrap().clear();
         assert!(r.chain.raw_transaction(&id).await.unwrap().is_some());
     }

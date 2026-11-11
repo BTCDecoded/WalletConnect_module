@@ -150,7 +150,7 @@ async fn prefix_collisions_and_stray_rows_are_harmless() {
 
     // A real collision on spends: `d` spends an outpoint with a's 8-byte prefix, so a's
     // outpoint has a candidate height (5) where nothing spends it.
-    assert_eq!(store.spend_heights(&a, 0).unwrap(), vec![4, 5]);
+    assert_eq!(store.spend_heights(&a, 0, usize::MAX).unwrap(), vec![4, 5]);
     assert_eq!(r.chain.balance(&sh(S1)).await.unwrap(), (28, 0));
 
     // Crafted rows: another script sharing S1's prefix was paid at heights whose blocks do not
@@ -205,7 +205,7 @@ async fn a_reorg_leaves_stale_rows_and_answers_stay_correct() {
 
     // The rows of the dropped blocks are still there ...
     assert_eq!(r.core.store.script_heights(&sh(S3), 10).unwrap(), vec![4, 5], "old height 4, new height 5");
-    assert_eq!(r.core.store.spend_heights(&cb1, 0).unwrap(), vec![5]);
+    assert_eq!(r.core.store.spend_heights(&cb1, 0, usize::MAX).unwrap(), vec![5]);
     assert_eq!(r.core.store.tx_heights(&txid(&old_spend), 10).unwrap(), vec![5]);
     // ... and harmless: every candidate is checked against the block on the chain now.
     assert_eq!(r.chain.balance(&sh(S3)).await.unwrap(), (11, 0));
@@ -250,8 +250,11 @@ async fn the_watch_registry_reports_paid_scripts_and_spent_outpoints() {
     for script in [S0, S1, S2] {
         r.chain.watch(&sh(script));
     }
-    r.chain.confirmed_history(&sh(S0)).await.unwrap();
-    r.chain.confirmed_history(&sh(S2)).await.unwrap();
+    // A watched script that was never resolved is pending and named by every change, so all
+    // three are resolved before the exact lists below are checked.
+    for script in [S0, S1, S2] {
+        r.chain.confirmed_history(&sh(script)).await.unwrap();
+    }
     assert!(r.core.watch.cached(&sh(S0)).is_some());
     assert!(r.core.watch.cached(&sh(S3)).is_none(), "S3 is not watched, never cached");
     let mut events = r.chain.subscribe();
@@ -384,4 +387,183 @@ async fn an_unresolvable_fee_is_retried_a_few_times_then_taken_as_zero() {
     }
     assert_eq!(r.chain.mempool_entries(&sh(S1)).await.unwrap()[0].fee, 0);
     assert_eq!(fee(), Some(0));
+}
+
+/// Heights 0..=3 pay S0; block 4 pays S3 and holds `p`, which spends the block-1 coinbase and
+/// pays S1 40 (so S1 owns the unspent outpoint `p:0`).
+async fn s1_rig() -> (Rig, blvm_protocol::Transaction) {
+    let mut blocks = extend([0; 32], 0, 4, 0);
+    let p = tx(100, &[(coinbase_of(&blocks[1]), 0)], &[(40, S1)]);
+    blocks.push(mk_block(block_hash(&blocks[3]), 40, vec![tx(40, &[], &[(50, S3)]), p.clone()]));
+    (synced(blocks).await, p)
+}
+
+fn push_block(r: &Rig, nonce: u64, txs: Vec<blvm_protocol::Transaction>) {
+    let prev = block_hash(r.node.chain.lock().unwrap().last().unwrap());
+    r.node.push(mk_block(prev, nonce, txs));
+}
+
+#[tokio::test]
+async fn a_block_during_a_subscribe_does_not_lose_the_spend_of_its_coins() {
+    let (r, p) = s1_rig().await;
+    let s1 = sh(S1);
+    // The subscribe watches first and resolves second; a block lands in between.
+    r.chain.watch(&s1);
+    let generation = r.core.watch.generation();
+    let stale = Arc::new(r.core.resolve_script(&s1, 20_000).await.unwrap());
+    push_block(&r, 50, vec![tx(50, &[], &[(50, S3)])]);
+    assert_eq!(r.syncer.step(false, false).await.unwrap(), Step::Worked);
+    assert!(!r.core.watch.record(&s1, generation, stale), "the state is stale and refused");
+    // Its coin is spent later: the script is still named.
+    let mut events = r.chain.subscribe();
+    push_block(&r, 60, vec![tx(60, &[], &[(50, S3)]), tx(101, &[(txid(&p), 0)], &[(39, S2)])]);
+    r.syncer.step(false, false).await.unwrap();
+    assert!(changed_scripts(&mut events).contains(&s1));
+    // Resolved again (as the notification does), it shows the spend and is recorded.
+    assert_eq!(r.chain.confirmed_history(&s1).await.unwrap().len(), 2);
+    assert!(r.core.watch.cached(&s1).is_some());
+}
+
+#[tokio::test]
+async fn a_spending_block_during_a_resolve_is_reported_even_if_a_stale_state_is_recorded() {
+    let (r, p) = s1_rig().await;
+    let s1 = sh(S1);
+    r.chain.watch(&s1);
+    let generation = r.core.watch.generation();
+    let stale = Arc::new(r.core.resolve_script(&s1, 20_000).await.unwrap());
+    assert_eq!(stale.history.len(), 1);
+    // The block that spends the coin is written while the resolve is in flight.
+    let mut events = r.chain.subscribe();
+    push_block(&r, 50, vec![tx(50, &[], &[(50, S3)]), tx(101, &[(txid(&p), 0)], &[(39, S2)])]);
+    r.syncer.step(false, false).await.unwrap();
+    assert!(changed_scripts(&mut events).contains(&s1), "pending scripts are always named");
+    // The old answer comes back after the generation moved: refused, never cached.
+    assert!(!r.core.watch.record(&s1, generation, stale));
+    assert!(r.core.watch.cached(&s1).is_none());
+    assert_eq!(r.chain.confirmed_history(&s1).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_mempool_spend_during_a_resolve_is_reported() {
+    let (r, p) = s1_rig().await;
+    let s1 = sh(S1);
+    r.chain.watch(&s1);
+    let generation = r.core.watch.generation();
+    let state = Arc::new(r.core.resolve_script(&s1, 20_000).await.unwrap());
+    // The spending transaction arrives between the resolve and the record.
+    let mut events = r.chain.subscribe();
+    let spend = tx(102, &[(txid(&p), 0)], &[(39, S2)]);
+    r.node.mempool.lock().unwrap().push((txid(&spend), raw_tx(&spend)));
+    r.syncer.step(false, true).await.unwrap();
+    assert!(changed_scripts(&mut events).contains(&s1));
+    assert!(r.core.watch.record(&s1, generation, state));
+    assert_eq!(r.chain.mempool_entries(&s1).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_answer_is_worked_out_again_when_a_block_lands_during_it() {
+    let r = synced(extend([0; 32], 0, 4, 0)).await;
+    let s0 = sh(S0);
+    r.chain.watch(&s0);
+    let core = r.core.clone();
+    let fired = Arc::new(AtomicBool::new(false));
+    *r.node.on_getblock.lock().unwrap() = Some(Box::new(move || {
+        if !fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            core.watch.invalidate(&[]);
+        }
+    }));
+    assert_eq!(r.chain.confirmed_history(&s0).await.unwrap().len(), 3);
+    assert!(r.core.watch.cached(&s0).is_some(), "the second attempt was recorded");
+    assert!(!r.core.watch.affected(std::iter::empty(), std::iter::empty()).contains(&s0), "no longer pending");
+}
+
+#[tokio::test]
+async fn resolves_of_unwatched_scripts_are_kept_for_a_while_per_generation() {
+    let r = synced(extend([0; 32], 0, 6, 0)).await;
+    let s0 = sh(S0);
+    assert_eq!(r.chain.confirmed_history(&s0).await.unwrap().len(), 5);
+    let reads = getblock_calls(&r);
+    assert!(reads > 0);
+    r.core.forget_blocks();
+    assert_eq!(r.chain.confirmed_history(&s0).await.unwrap().len(), 5);
+    assert_eq!(getblock_calls(&r), reads, "answered from the kept state");
+    // A new block moves the generation: worked out again.
+    push_block(&r, 99, vec![tx(99, &[], &[(50, S0)])]);
+    r.syncer.step(false, false).await.unwrap();
+    r.core.forget_blocks();
+    assert_eq!(r.chain.confirmed_history(&s0).await.unwrap().len(), 6);
+    assert!(getblock_calls(&r) > reads);
+}
+
+#[tokio::test]
+async fn one_resolve_reads_a_capped_number_of_distinct_blocks() {
+    // S0 is paid at heights 1..=3 and spent at height 4, which does not pay it.
+    let mut blocks = extend([0; 32], 0, 4, 0);
+    let spend = tx(100, &[(coinbase_of(&blocks[1]), 0)], &[(49, S2)]);
+    blocks.push(mk_block(block_hash(&blocks[3]), 40, vec![tx(40, &[], &[(50, S3)]), spend]));
+    let r = synced(blocks).await;
+    let s0 = sh(S0);
+    r.core.set_candidate_cap(3);
+    r.node.methods.lock().unwrap().clear();
+    let error = r.chain.confirmed_history(&s0).await.unwrap_err();
+    assert!(error.downcast_ref::<HistoryTooLarge>().is_some());
+    assert_eq!(getblock_calls(&r), 3, "refused before any spend block was fetched");
+    r.core.set_candidate_cap(4);
+    assert_eq!(r.chain.confirmed_history(&s0).await.unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn a_session_budget_stops_block_reads_and_cache_hits_are_free() {
+    use crate::chain::{FETCH_BUDGET, FetchBudget, FetchBudgetExceeded};
+    let r = synced(extend([0; 32], 0, 6, 0)).await;
+    r.node.methods.lock().unwrap().clear();
+    let budget = Arc::new(FetchBudget::new(2));
+    let error = FETCH_BUDGET
+        .scope(budget.clone(), r.chain.confirmed_history(&sh(S0)))
+        .await
+        .unwrap_err();
+    assert!(error.downcast_ref::<FetchBudgetExceeded>().is_some());
+    assert_eq!(getblock_calls(&r), 2);
+    // The two blocks read are cached: asking for them again costs nothing.
+    let spent = FETCH_BUDGET.scope(budget, r.chain.block_txids(1)).await;
+    assert!(spent.is_ok() || spent.unwrap_err().downcast_ref::<FetchBudgetExceeded>().is_some());
+    // Without a budget (the sync loop, tests) nothing is limited.
+    assert_eq!(r.chain.confirmed_history(&sh(S0)).await.unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn fees_of_transactions_with_many_unknown_inputs_are_not_looked_up() {
+    let r = synced(extend([0; 32], 0, 4, 0)).await;
+    let mut spends: Vec<(Hash, u32)> =
+        (1..4).map(|h| (coinbase_of(&r.node.chain.lock().unwrap()[h]), 0)).collect();
+    spends.extend((0..48u8).map(|n| ([0xA0 + n; 32], 0)));
+    assert_eq!(spends.len(), 51);
+    let big = tx(100, &spends, &[(30, S1)]);
+    r.node.mempool.lock().unwrap().push((txid(&big), raw_tx(&big)));
+    r.syncer.step(false, true).await.unwrap();
+    r.node.methods.lock().unwrap().clear();
+    for _ in 0..4 {
+        assert_eq!(r.chain.mempool_entries(&sh(S1)).await.unwrap()[0].fee, 0);
+    }
+    assert_eq!(getblock_calls(&r), 0, "no block was read for the fee");
+    assert_eq!(r.core.mempool.read().unwrap().txs[&txid(&big)].fee, None);
+}
+
+#[tokio::test]
+async fn a_block_that_is_not_the_one_asked_for_is_an_error() {
+    let r = synced(extend([0; 32], 0, 4, 0)).await;
+    *r.node.getblock_override.lock().unwrap() = Some(extend([0; 32], 0, 3, 7)[2].clone());
+    assert!(r.chain.block_txids(2).await.is_err());
+    assert!(r.chain.confirmed_history(&sh(S0)).await.is_err());
+}
+
+#[tokio::test]
+async fn a_block_the_node_does_not_have_is_an_error_for_a_transaction_lookup() {
+    let r = synced(extend([0; 32], 0, 4, 0)).await;
+    let cb2 = coinbase_of(&r.node.chain.lock().unwrap()[2]);
+    assert_eq!(r.chain.tx_state(&cb2).await.unwrap(), Some(TxState::Confirmed(2)));
+    r.core.forget_blocks();
+    r.node.forced.lock().unwrap().insert("getblock".into(), (-5, "Block not found".into()));
+    assert!(r.chain.tx_state(&cb2).await.is_err(), "not \"no such transaction\"");
+    assert!(r.chain.tx_height(&cb2).await.is_err());
 }

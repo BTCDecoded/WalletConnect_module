@@ -8,7 +8,7 @@ use super::{
     CP_CHANGES_PER_MINUTE, Hub, IDLE_TIMEOUT, MAX_BATCH_ITEMS, MAX_LINE, History, header_json,
     methods,
 };
-use crate::chain::ChainEvent;
+use crate::chain::{ChainEvent, FETCH_BLOCKS_PER_MINUTE, FETCH_BUDGET, FetchBudget};
 use blvm_protocol::Hash;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
@@ -46,6 +46,8 @@ pub struct Session {
     /// tree over all headers, so changing it is limited).
     cp_last: Option<u64>,
     cp_changes: VecDeque<Instant>,
+    /// Block reads from the node this session may cause (see [`FETCH_BLOCKS_PER_MINUTE`]).
+    pub budget: Arc<FetchBudget>,
 }
 
 /// Bounded queue to the writer task. A client that does not read fills it and is dropped.
@@ -147,6 +149,7 @@ impl Session {
             close: false,
             cp_last: None,
             cp_changes: VecDeque::new(),
+            budget: Arc::new(FetchBudget::new(FETCH_BLOCKS_PER_MINUTE)),
         }
     }
 
@@ -172,7 +175,8 @@ impl Session {
             Item::Bad(id) => Some(error_response(&id, &invalid_request())),
             Item::Call(Request { id, method, params }) => {
                 let result = if bucket.take() {
-                    methods::dispatch(self, &method, params).await
+                    let budget = self.budget.clone();
+                    FETCH_BUDGET.scope(budget, methods::dispatch(self, &method, params)).await
                 } else {
                     Err(RpcError::bad_request("request rate limit exceeded; slow down"))
                 };
@@ -233,7 +237,8 @@ impl Session {
         let max = self.hub.max_history;
         let mut computed = Vec::with_capacity(hashes.len());
         for h in hashes {
-            if let Ok(history) = History::read(&self.hub.chain, &h, max, false).await {
+            let read = History::read(&self.hub.chain, &h, max, false);
+            if let Ok(history) = FETCH_BUDGET.scope(self.budget.clone(), read).await {
                 computed.push((h, history.status()));
             }
         }
@@ -325,7 +330,13 @@ pub async fn run(stream: TcpStream, hub: Arc<Hub>, id: u64, mut stop: watch::Rec
             _ = outbox.tx.closed() => break,
             _ = &mut idle => break,
             event = events.recv() => {
-                if !session.on_event(event, &outbox).await {
+                // Not answering from an index that was declared invalid: a stop ends the work.
+                let keep = tokio::select! {
+                    biased;
+                    _ = stop.changed() => break,
+                    keep = session.on_event(event, &outbox) => keep,
+                };
+                if !keep {
                     break;
                 }
             }
@@ -339,7 +350,12 @@ pub async fn run(stream: TcpStream, hub: Arc<Hub>, id: u64, mut stop: watch::Rec
                         let answer = if buf.iter().all(u8::is_ascii_whitespace) {
                             None
                         } else {
-                            session.handle_line(&buf, &mut bucket).await
+                            // A long request must not delay the close, nor answer after it.
+                            tokio::select! {
+                                biased;
+                                _ = stop.changed() => break,
+                                answer = session.handle_line(&buf, &mut bucket) => answer,
+                            }
                         };
                         buf.clear();
                         if let Some(answer) = answer {
@@ -437,6 +453,17 @@ mod tests {
         let mut r = rig(6, 5).await;
         let ok = ask(&mut r.session, "blockchain.scripthash.get_history", serde_json::json!([hex::encode(sh(S0))])).await;
         assert_eq!(ok["result"].as_array().unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_session_over_its_block_budget_gets_an_error_and_stays_connected() {
+        let mut r = rig(6, 100).await;
+        r.session.budget = Arc::new(FetchBudget::new(2));
+        let s0 = hex::encode(crate::testutil::sh(crate::testutil::S0));
+        let answer = ask(&mut r.session, "blockchain.scripthash.get_history", serde_json::json!([s0])).await;
+        assert_eq!(answer["error"]["message"], "too many block reads; slow down");
+        let ping = ask(&mut r.session, "server.ping", serde_json::json!([])).await;
+        assert!(ping.get("error").is_none());
     }
 
     #[tokio::test]
