@@ -1,0 +1,55 @@
+[package]
+name = "blvm-wallet-gateway"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+authors = ["Bitcoin Commons Contributors"]
+description = "Wallet gateway: reads a node over JSON-RPC, keeps an address index, serves the Electrum protocol."
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "blvm-wallet-gateway"
+path = "src/main.rs"
+
+[lib]
+name = "blvm_wallet_gateway"
+path = "src/lib.rs"
+
+[dependencies]
+blvm-wallet-index = { path = "../blvm-wallet-index" }
+blvm-node = { version = ">=0.1, <1", features = ["sled"] }
+blvm-protocol = { version = ">=0.1, <1" }
+
+sled = "0.34"
+tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "sync", "net", "io-util", "time", "signal", "fs"] }
+async-trait = "0.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "=0.8.2"
+sha2 = "=0.10.9"
+hex = "=0.4.3"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "=3.8.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+# Local monorepo: sibling paths override the version pins above.
+[patch.crates-io]
+quinn-proto = { git = "https://github.com/quinn-rs/quinn", tag = "quinn-proto-0.11.15" }
+blvm-node = { path = "../blvm-node" }
+blvm-sdk = { path = "../blvm-sdk" }
+blvm-sdk-macros = { path = "../blvm-sdk/crates/blvm-sdk-macros" }
+blvm-protocol = { path = "../blvm-protocol" }
+blvm-consensus = { path = "../blvm-consensus" }
+blvm-primitives = { path = "../blvm-primitives" }
+blvm-secp256k1 = { path = "../blvm-secp256k1" }
+blvm-spec-lock = { path = "../blvm-spec-lock" }
+blvm-muhash = { path = "../blvm-muhash" }

@@ -1,0 +1,206 @@
+//! A fake node for tests: hand-built blocks served through the `Transport` trait.
+
+use crate::block::{from_display_hex, header_hash, sha256d, to_display_hex};
+use crate::rpc::{HttpReply, RpcClient, RpcTuning, Transport, TransportError};
+use async_trait::async_trait;
+use blvm_protocol::block::calculate_tx_id;
+use blvm_protocol::serialization::{serialize_block, serialize_transaction};
+use blvm_protocol::{
+    Block, BlockHeader, Hash, OutPoint, Transaction, TransactionInput, TransactionOutput,
+};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub const S0: &[u8] = &[0x51];
+pub const S1: &[u8] = &[0x52];
+pub const S2: &[u8] = &[0x53];
+pub const S3: &[u8] = &[0x54];
+
+pub fn sh(script: &[u8]) -> Hash {
+    blvm_wallet_index::script_hash(script)
+}
+
+pub fn tx(lock_time: u64, spends: &[(Hash, u32)], outputs: &[(i64, &[u8])]) -> Transaction {
+    let inputs: Vec<TransactionInput> = if spends.is_empty() {
+        vec![TransactionInput {
+            prevout: OutPoint { hash: [0; 32], index: 0xffff_ffff },
+            script_sig: Vec::new(),
+            sequence: 0xffff_ffff,
+        }]
+    } else {
+        spends
+            .iter()
+            .map(|(hash, index)| TransactionInput {
+                prevout: OutPoint { hash: *hash, index: *index },
+                script_sig: Vec::new(),
+                sequence: 0xffff_ffff,
+            })
+            .collect()
+    };
+    Transaction {
+        version: 2,
+        inputs: inputs.into(),
+        outputs: outputs
+            .iter()
+            .map(|(value, script)| TransactionOutput { value: *value, script_pubkey: script.to_vec() })
+            .collect::<Vec<_>>()
+            .into(),
+        lock_time,
+    }
+}
+
+pub fn raw_tx(tx: &Transaction) -> Vec<u8> {
+    serialize_transaction(tx)
+}
+
+pub fn txid(tx: &Transaction) -> Hash {
+    calculate_tx_id(tx)
+}
+
+/// A raw block extending `prev` (internal-order hash) with the given transactions.
+pub fn mk_block(prev: Hash, nonce: u64, txs: Vec<Transaction>) -> Vec<u8> {
+    let header = BlockHeader {
+        version: 1,
+        prev_block_hash: prev,
+        merkle_root: [0; 32],
+        timestamp: 1_700_000_000 + nonce,
+        bits: 0x1d00ffff,
+        nonce,
+    };
+    serialize_block(&Block::from_parts(header, txs.into_boxed_slice()))
+}
+
+pub fn block_hash(raw: &[u8]) -> Hash {
+    header_hash(&raw[..80])
+}
+
+/// Blocks `from..from+count` on top of `prev`; each coinbase pays 50 to S0. `tag` makes forks
+/// differ. Returns the raw blocks.
+pub fn extend(prev: Hash, from: u64, count: u64, tag: u64) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut prev = prev;
+    for h in from..from + count {
+        let cb = tx(h + tag * 1_000_000, &[], &[(50, S0)]);
+        let raw = mk_block(prev, h + tag * 1_000_000, vec![cb]);
+        prev = block_hash(&raw);
+        out.push(raw);
+    }
+    out
+}
+
+#[derive(Default)]
+pub struct FakeNode {
+    pub chain: Mutex<Vec<Vec<u8>>>,
+    /// Old blocks still served by hash after a reorg.
+    pub stale: Mutex<Vec<Vec<u8>>>,
+    pub mempool: Mutex<Vec<(Hash, Vec<u8>)>>,
+    pub sent: Mutex<Vec<String>>,
+    pub methods: Mutex<Vec<String>>,
+}
+
+impl FakeNode {
+    pub fn new(chain: Vec<Vec<u8>>) -> Arc<FakeNode> {
+        Arc::new(FakeNode { chain: Mutex::new(chain), ..Default::default() })
+    }
+
+    pub fn client(self: &Arc<Self>) -> Arc<RpcClient> {
+        Arc::new(RpcClient::new(
+            Box::new(self.clone()),
+            RpcTuning {
+                rate: 100_000.0,
+                burst: 100_000.0,
+                base_backoff: Duration::from_millis(1),
+                max_backoff: Duration::from_millis(2),
+                max_attempts: 2,
+            },
+        ))
+    }
+
+    /// Replace everything from `height` up with `blocks` (old ones stay available by hash).
+    pub fn reorg(&self, height: usize, blocks: Vec<Vec<u8>>) {
+        let mut chain = self.chain.lock().unwrap();
+        let old = chain.split_off(height);
+        self.stale.lock().unwrap().extend(old);
+        chain.extend(blocks);
+    }
+
+    pub fn push(&self, raw: Vec<u8>) {
+        self.chain.lock().unwrap().push(raw);
+    }
+
+    fn handle(&self, request: &Value) -> Value {
+        let id = request["id"].clone();
+        let method = request["method"].as_str().unwrap_or("").to_string();
+        self.methods.lock().unwrap().push(method.clone());
+        let params = &request["params"];
+        let ok = |result: Value| json!({"jsonrpc":"2.0","result":result,"id":id});
+        let err = |code: i64, message: &str| {
+            json!({"jsonrpc":"2.0","error":{"code":code,"message":message},"id":id})
+        };
+        let chain = self.chain.lock().unwrap();
+        match method.as_str() {
+            "getblockcount" => ok(json!(chain.len() - 1)),
+            "getbestblockhash" => {
+                ok(json!(to_display_hex(&block_hash(chain.last().expect("chain")))))
+            }
+            "getblockhash" => match params[0].as_u64().and_then(|h| chain.get(h as usize)) {
+                Some(raw) => ok(json!(to_display_hex(&block_hash(raw)))),
+                None => err(-5, "Block not found"),
+            },
+            "getblock" => {
+                let wanted = params[0].as_str().and_then(from_display_hex);
+                let stale = self.stale.lock().unwrap();
+                let found = chain
+                    .iter()
+                    .chain(stale.iter())
+                    .find(|raw| Some(sha256d(&raw[..80])) == wanted);
+                match found {
+                    // Like the real node: no body for the genesis block.
+                    Some(raw) if wanted != Some(block_hash(&chain[0])) => ok(json!(hex::encode(raw))),
+                    _ => err(-5, "Block not found"),
+                }
+            }
+            "getblockheader" => {
+                let wanted = params[0].as_str().and_then(from_display_hex);
+                match chain.iter().find(|raw| Some(sha256d(&raw[..80])) == wanted) {
+                    Some(raw) => ok(json!(hex::encode(&raw[..80]))),
+                    None => err(-5, "Block not found"),
+                }
+            }
+            "getrawmempool" => ok(json!(
+                self.mempool.lock().unwrap().iter().map(|(id, _)| to_display_hex(id)).collect::<Vec<_>>()
+            )),
+            "getrawtransaction" => {
+                let wanted = params[0].as_str().and_then(from_display_hex);
+                let pool = self.mempool.lock().unwrap();
+                match pool.iter().find(|(id, _)| Some(*id) == wanted) {
+                    Some((_, raw)) => ok(json!(hex::encode(raw))),
+                    None => err(-5, "No such mempool transaction"),
+                }
+            }
+            "sendrawtransaction" => {
+                let text = params[0].as_str().unwrap_or("").to_string();
+                if text == "bad" {
+                    return err(-26, "bad-txns-inputs-missingorspent");
+                }
+                self.sent.lock().unwrap().push(text);
+                ok(json!("ab".repeat(32)))
+            }
+            "estimatesmartfee" => ok(json!({"feerate": 0.0001, "blocks": 2})),
+            _ => err(-32601, "Method not found"),
+        }
+    }
+}
+
+#[async_trait]
+impl Transport for Arc<FakeNode> {
+    async fn post(&self, body: &[u8]) -> Result<HttpReply, TransportError> {
+        let request: Value = serde_json::from_slice(body).map_err(|e| TransportError::Io(e.to_string()))?;
+        let answer = match &request {
+            Value::Array(items) => Value::Array(items.iter().map(|r| self.handle(r)).collect()),
+            single => self.handle(single),
+        };
+        Ok(HttpReply { status: 200, body: serde_json::to_vec(&answer).unwrap() })
+    }
+}
