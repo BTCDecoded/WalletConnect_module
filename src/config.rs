@@ -114,8 +114,8 @@ impl Config {
             bail!("node needs rpc_cookie_file or rpc_user and rpc_password");
         }
         if let Some(rate) = self.node.rpc_rate {
-            if !(0.1..=50.0).contains(&rate) {
-                bail!("rpc_rate must be between 0.1 and 50");
+            if !(0.1..=5000.0).contains(&rate) {
+                bail!("rpc_rate must be between 0.1 and 5000");
             }
         }
         Ok(())
@@ -195,5 +195,14 @@ max_clients = 8
         assert!(Config::parse(&https).is_err());
         let scope = FULL.replace("\"lan\"", "\"moon\"");
         assert!(Config::parse(&scope).is_err());
+    }
+
+    #[test]
+    fn rpc_rate_is_capped_at_5000() {
+        let with = |rate: &str| FULL.replace("rpc_cookie_file = \"/n/.cookie\"", &format!("rpc_cookie_file = \"/n/.cookie\"\nrpc_rate = {rate}"));
+        assert!(Config::parse(&with("5000")).is_ok());
+        assert!(Config::parse(&with("5000.5")).is_err());
+        assert!(Config::parse(&with("0.01")).is_err());
+        assert_eq!(Config::parse(FULL).unwrap().node.rpc_rate, None);
     }
 }

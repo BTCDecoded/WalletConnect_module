@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use blvm_wallet_gateway::server::ElectrumServer;
 use blvm_wallet_gateway::{Config, Gateway};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -51,9 +52,15 @@ fn main() -> Result<()> {
         .build()?;
     let result = runtime.block_on(async {
         let gateway = Gateway::start(config)?;
+        let server = ElectrumServer::spawn(
+            gateway.chain(),
+            gateway.shared(),
+            gateway.config().electrum.clone(),
+        );
         tracing::info!("blvm-wallet-gateway {} started", env!("CARGO_PKG_VERSION"));
         wait_for_signal().await;
         tracing::info!("stopping");
+        server.stop().await;
         gateway.shutdown().await;
         Ok::<(), anyhow::Error>(())
     });

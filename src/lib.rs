@@ -6,8 +6,10 @@
 pub mod block;
 pub mod chain;
 pub mod config;
+pub mod electrum;
 pub mod mempool;
 pub mod rpc;
+pub mod server;
 pub mod status;
 pub mod store;
 pub mod sync;
