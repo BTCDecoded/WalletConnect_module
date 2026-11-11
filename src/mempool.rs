@@ -5,7 +5,7 @@
 
 use crate::block::{from_display_hex, parse_transaction, to_display_hex};
 use crate::chain::Core;
-use crate::rpc::MAX_BATCH;
+use crate::rpc::{MAX_BATCH, RpcError};
 use anyhow::{Result, anyhow};
 use blvm_protocol::{Hash, Transaction};
 use blvm_wallet_index::{
@@ -17,8 +17,9 @@ use std::collections::{HashMap, HashSet};
 /// Do not track more than this many transactions, or this many raw bytes.
 pub const MAX_TRACKED: usize = 20_000;
 pub const MAX_RAW_BYTES: usize = 64 * 1024 * 1024;
-/// Transactions fetched per refresh (batches of 10).
-const FETCH_BATCHES: usize = 2;
+/// Fetch batches (of 10) run per refresh while transactions wait to be fetched. The RPC pacer
+/// still sets the real speed; this only bounds how long one refresh holds the sync loop.
+const FETCH_BATCHES: usize = 10;
 /// A transaction whose inputs cannot be resolved is indexed with fee 0 after this many tries.
 const MAX_ATTEMPTS: u8 = 3;
 
@@ -43,8 +44,11 @@ pub struct MempoolState {
     pub spent: HashMap<(Hash, u32), Hash>,
     raw_bytes: usize,
     pending: HashMap<Hash, Pending>,
-    /// Transactions the node would not give us; forgotten when they leave its mempool.
-    skipped: HashSet<Hash>,
+    /// Transactions the node said it does not have (or sent bytes that are not that transaction);
+    /// forgotten when they leave its mempool. A transient node error is not recorded here.
+    pub(crate) skipped: HashSet<Hash>,
+    /// Listed transactions were left unfetched by the last refresh.
+    pub(crate) backlog: bool,
 }
 
 impl MempoolState {
@@ -76,6 +80,42 @@ impl MempoolState {
 
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// Script hashes whose unconfirmed history changes when `txid` leaves the set, beyond the
+    /// rows the index holds for it: owners of the unconfirmed outputs it spends, and the outputs
+    /// of tracked children that lose their unconfirmed parent.
+    fn scripts_touched_by_removal(&self, txid: &Hash) -> Vec<Hash> {
+        let Some(tracked) = self.txs.get(txid) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (prev, index) in &tracked.ins {
+            if let Some((_, owner)) = self.txs.get(prev).and_then(|p| p.outs.get(*index as usize)) {
+                out.push(*owner);
+            }
+        }
+        for index in 0..tracked.outs.len() {
+            if let Some(child) = self.spent.get(&(*txid, index as u32)).and_then(|c| self.txs.get(c)) {
+                out.extend(child.outs.iter().map(|(_, owner)| *owner));
+            }
+        }
+        out
+    }
+
+    /// Tracked transactions (not in `confirmed`) that spend an output of a transaction in
+    /// `confirmed`: `(txid, raw, fee)`.
+    fn children_of(&self, confirmed: &HashSet<Hash>) -> Vec<(Hash, Vec<u8>, u64)> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for ((prev, _), child) in &self.spent {
+            if confirmed.contains(prev) && !confirmed.contains(child) && seen.insert(*child) {
+                if let Some(tracked) = self.txs.get(child) {
+                    out.push((*child, tracked.raw.clone(), tracked.fee));
+                }
+            }
+        }
+        out
     }
 
     /// True when a tracked transaction spends an output of another tracked transaction.
@@ -112,9 +152,10 @@ pub async fn refresh(core: &Core) -> Result<Vec<Hash>> {
         .collect();
     let listed_set: HashSet<Hash> = listed.iter().copied().collect();
     let mut changed = Vec::new();
+    let mut tried: HashSet<Hash> = HashSet::new();
 
-    // Removals, and the ids still to fetch.
-    let to_fetch: Vec<Hash> = {
+    // Removals.
+    {
         let mut state = core.mempool.write().unwrap_or_else(|p| p.into_inner());
         let gone: Vec<Hash> = state
             .txs
@@ -123,53 +164,124 @@ pub async fn refresh(core: &Core) -> Result<Vec<Hash>> {
             .copied()
             .collect();
         for txid in gone {
+            changed.extend(state.scripts_touched_by_removal(&txid));
             changed.extend(remove_mempool_with(&*core.store, &txid)?);
             state.remove(&txid);
         }
         state.pending.retain(|id, _| listed_set.contains(id));
         state.skipped.retain(|id| listed_set.contains(id));
-        listed
-            .iter()
-            .filter(|id| {
-                !state.txs.contains_key(*id)
-                    && !state.pending.contains_key(*id)
-                    && !state.skipped.contains(*id)
-            })
-            .take(FETCH_BATCHES * MAX_BATCH)
-            .copied()
-            .collect()
-    };
+    }
 
-    if !to_fetch.is_empty() {
+    // Fetch what is new, in several batches while a backlog lasts.
+    for _ in 0..FETCH_BATCHES {
+        let to_fetch: Vec<Hash> = {
+            let mut state = core.mempool.write().unwrap_or_else(|p| p.into_inner());
+            let (batch, more) = {
+                let mut wanted = listed.iter().filter(|id| {
+                    !state.txs.contains_key(*id)
+                        && !state.pending.contains_key(*id)
+                        && !state.skipped.contains(*id)
+                        && !tried.contains(*id)
+                });
+                let batch: Vec<Hash> = wanted.by_ref().take(MAX_BATCH).copied().collect();
+                (batch, wanted.next().is_some())
+            };
+            state.backlog = more;
+            batch
+        };
+        if to_fetch.is_empty() {
+            break;
+        }
+        tried.extend(to_fetch.iter().copied());
         let params: Vec<String> = to_fetch.iter().map(to_display_hex).collect();
         let calls: Vec<(&str, Value)> = params
             .iter()
             .map(|id| ("getrawtransaction", json!([id, false])))
             .collect();
         let answers = core.rpc.batch(&calls).await.map_err(anyhow::Error::from)?;
-        let mut state = core.mempool.write().unwrap_or_else(|p| p.into_inner());
-        for (txid, answer) in to_fetch.iter().zip(answers) {
-            let parsed = answer
-                .ok()
-                .and_then(|v| v.as_str().and_then(|s| hex::decode(s).ok()))
-                .and_then(|raw| {
-                    parse_transaction(&raw)
-                        .ok()
-                        .filter(|(_, id)| id == txid)
-                        .map(|(tx, _)| (raw, tx))
-                });
-            match parsed {
-                Some((raw, tx)) => {
-                    state.pending.insert(*txid, Pending { raw, tx, attempts: 0 });
-                }
-                None => {
-                    state.skipped.insert(*txid);
+        {
+            let mut state = core.mempool.write().unwrap_or_else(|p| p.into_inner());
+            for (txid, answer) in to_fetch.iter().zip(answers) {
+                match answer {
+                    Ok(value) => match decode_answer(&value, txid) {
+                        Some((raw, tx)) => {
+                            state.pending.insert(*txid, Pending { raw, tx, attempts: 0 });
+                        }
+                        // Bytes that are not that transaction: do not ask again.
+                        None => {
+                            state.skipped.insert(*txid);
+                        }
+                    },
+                    // The node does not have it (any more).
+                    Err(e) if e.code == NOT_FOUND => {
+                        state.skipped.insert(*txid);
+                    }
+                    // Anything else may pass: it is asked for again in the next round or cycle.
+                    Err(_) => {}
                 }
             }
         }
+        changed.extend(resolve_pending(core)?);
     }
 
     changed.extend(resolve_pending(core)?);
+    Ok(dedup(changed))
+}
+
+/// RPC error code for "no such transaction".
+const NOT_FOUND: i64 = -5;
+
+/// The transaction in a `getrawtransaction` answer, if it is the one asked for.
+fn decode_answer(value: &Value, txid: &Hash) -> Option<(Vec<u8>, Transaction)> {
+    let raw = value.as_str().and_then(|s| hex::decode(s).ok())?;
+    let (tx, id) = parse_transaction(&raw).ok()?;
+    (id == *txid).then_some((raw, tx))
+}
+
+/// Fetch one transaction the node has just accepted (after a broadcast) and index it at once.
+/// Returns the script hashes whose history changed. Quiet when the node does not have it.
+pub async fn fetch_now(core: &Core, txid: &Hash) -> Result<Vec<Hash>> {
+    {
+        let state = core.mempool.read().unwrap_or_else(|p| p.into_inner());
+        if state.txs.contains_key(txid) || state.pending.contains_key(txid) {
+            return Ok(Vec::new());
+        }
+    }
+    let answer = match core.rpc.call("getrawtransaction", json!([to_display_hex(txid), false])).await {
+        Ok(value) => value,
+        Err(RpcError::Node(_)) => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let Some((raw, tx)) = decode_answer(&answer, txid) else {
+        return Ok(Vec::new());
+    };
+    core.mempool
+        .write()
+        .unwrap_or_else(|p| p.into_inner())
+        .pending
+        .insert(*txid, Pending { raw, tx, attempts: 0 });
+    Ok(dedup(resolve_pending(core)?))
+}
+
+/// A block was indexed. Its transactions are no longer unconfirmed; tracked transactions that
+/// spend its outputs are indexed again, because the owner of such an output has a script row for
+/// the spend only now that the output is confirmed. Returns the script hashes that changed
+/// (the children's scripts, the owners of the outputs they spend).
+pub fn after_block(core: &Core, txids: &[Hash]) -> Result<Vec<Hash>> {
+    let confirmed: HashSet<Hash> = txids.iter().copied().collect();
+    let children = {
+        let mut state = core.mempool.write().unwrap_or_else(|p| p.into_inner());
+        let children = state.children_of(&confirmed);
+        state.on_block(txids);
+        children
+    };
+    let mut changed = Vec::new();
+    for (_, raw, fee) in children {
+        let Ok((tx, _)) = parse_transaction(&raw) else {
+            continue;
+        };
+        changed.extend(index_mempool_with(&*core.store, &tx, fee)?);
+    }
     Ok(dedup(changed))
 }
 

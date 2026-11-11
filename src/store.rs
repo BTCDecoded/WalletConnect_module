@@ -13,11 +13,16 @@ pub struct SledStore {
 }
 
 impl SledStore {
-    /// Open (or create) the database in `dir`. The page cache is kept small for small machines.
+    /// Open with the default page cache (128 MiB).
     pub fn open(dir: &Path) -> Result<Self> {
+        Self::open_with_cache(dir, 128)
+    }
+
+    /// Open (or create) the database in `dir` with a page cache of `cache_mb` MiB.
+    pub fn open_with_cache(dir: &Path, cache_mb: u64) -> Result<Self> {
         let db = sled::Config::new()
             .path(dir)
-            .cache_capacity(128 * 1024 * 1024)
+            .cache_capacity(cache_mb.saturating_mul(1024 * 1024))
             .open()?;
         let tree = db.open_tree(TREE_NAME)?;
         Ok(Self { db, tree })

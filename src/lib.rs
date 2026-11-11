@@ -46,13 +46,17 @@ impl Gateway {
         if let Some(parent) = config.status_file.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let store = Arc::new(SledStore::open(&config.data_dir.join("index"))?);
+        let store = Arc::new(SledStore::open_with_cache(&config.data_dir.join("index"), config.index.cache_mb)?);
         let (client, _) = RpcClient::from_config(&config.node)?;
         let shared = Arc::new(Shared::new());
         let core = Core::new(store, Arc::new(client), shared);
         let stop = Arc::new(AtomicBool::new(false));
         let config = Arc::new(config);
-        let syncer = Syncer::new(core.clone(), stop.clone(), SyncTuning::default());
+        let tuning = SyncTuning {
+            serve_during_node_sync: config.electrum.serve_during_node_sync,
+            ..SyncTuning::default()
+        };
+        let syncer = Syncer::new(core.clone(), stop.clone(), tuning);
         let sync_task = tokio::spawn(async move { syncer.run().await });
         let status_task = tokio::spawn(status_loop(core.clone(), config.clone()));
         Ok(Gateway {

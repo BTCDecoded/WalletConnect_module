@@ -9,7 +9,9 @@
 //! database reads are synchronous (sled); callers that serve many clients may wrap long scans in
 //! `spawn_blocking`.
 
-use crate::block::{ParsedBlock, header_hash, parse_block, to_display_hex};
+use crate::block::{
+    ParsedBlock, from_display_hex, header_hash, parse_block, parse_transaction, to_display_hex,
+};
 use crate::mempool::MempoolState;
 use crate::rpc::{RpcClient, RpcError};
 use crate::status::Shared;
@@ -17,14 +19,14 @@ use crate::store::SledStore;
 use anyhow::{Context, Result};
 use blvm_protocol::Hash;
 use blvm_wallet_index::{
-    HistoryTx, confirmed_balance, confirmed_history, header_at_with, header_tip_with, mempool_for_with,
-    tx_location, unspent_outputs,
+    HistoryTx, PrefixScan, confirmed_balance, confirmed_history, header_at_with, header_tip_with,
+    mempool_for_with, tx_location, unspent_outputs,
 };
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, RwLock};
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, Semaphore, broadcast};
 
 /// An 80-byte block header.
 pub type Header = [u8; 80];
@@ -107,6 +109,11 @@ pub struct Core {
     pub events: broadcast::Sender<ChainEvent>,
     pub mempool: RwLock<MempoolState>,
     blocks: Mutex<BlockCache>,
+    /// One wallet-triggered block fetch at a time (a session handles one request at a time, so
+    /// this is also at most one per session), so wallets cannot crowd the sync loop out of the
+    /// shared RPC pacer. Waiting callers queue here and find the block cached when their turn
+    /// comes.
+    block_fetch: Semaphore,
     /// Wakes the sync loop early (after a broadcast).
     pub poke: Notify,
 }
@@ -121,6 +128,7 @@ impl Core {
             events,
             mempool: RwLock::new(MempoolState::default()),
             blocks: Mutex::new(BlockCache::default()),
+            block_fetch: Semaphore::new(1),
             poke: Notify::new(),
         })
     }
@@ -319,12 +327,21 @@ impl Chain {
         Ok(self.block_at(height).await?.map(|b| b.txids.clone()))
     }
 
+    fn cached_block(&self, hash: &Hash) -> Option<Arc<CachedBlock>> {
+        self.core.blocks.lock().unwrap_or_else(|p| p.into_inner()).get(hash)
+    }
+
     async fn block_at(&self, height: u64) -> Result<Option<Arc<CachedBlock>>> {
         let Some(header) = self.header(height)? else {
             return Ok(None);
         };
         let hash = header_hash(&header);
-        if let Some(block) = self.core.blocks.lock().unwrap_or_else(|p| p.into_inner()).get(&hash) {
+        if let Some(block) = self.cached_block(&hash) {
+            return Ok(Some(block));
+        }
+        let _turn = self.core.block_fetch.acquire().await.context("block fetch queue closed")?;
+        // Someone ahead of us in the queue may have fetched it.
+        if let Some(block) = self.cached_block(&hash) {
             return Ok(Some(block));
         }
         let answer = match self
@@ -334,12 +351,21 @@ impl Chain {
             .await
         {
             Ok(v) => v,
-            Err(RpcError::Node(_)) => return Ok(None),
+            // Only "no such block" means the block is not there; anything else is a node problem.
+            Err(RpcError::Node(e)) if is_not_found(&e) => return Ok(None),
+            Err(RpcError::Node(_)) => anyhow::bail!("node error"),
             Err(e) => return Err(e.into()),
         };
-        let raw = hex::decode(answer.as_str().context("getblock returned no hex")?)?;
-        let ParsedBlock { ranges, txids, .. } = parse_block(&raw)?;
-        let block = Arc::new(CachedBlock { raw, ranges, txids });
+        let text = answer.as_str().context("getblock returned no hex")?.to_string();
+        // Hex decoding and parsing a block is real work: keep it off the async threads.
+        let block = tokio::task::spawn_blocking(move || -> Result<CachedBlock> {
+            let raw = hex::decode(text)?;
+            let ParsedBlock { ranges, txids, .. } = parse_block(&raw)?;
+            Ok(CachedBlock { raw, ranges, txids })
+        })
+        .await
+        .context("block parser stopped")??;
+        let block = Arc::new(block);
         self.core
             .blocks
             .lock()
@@ -349,16 +375,44 @@ impl Chain {
     }
 
     /// Submit a raw transaction (hex). `Ok` is the transaction id in display form; `Err` carries
-    /// the node's own error text.
+    /// the node's own error text. The call is sent once and never repeated automatically: on a
+    /// timeout or a reset the wallet gets the error and decides. A node that already has the
+    /// transaction ("already in mempool", "already known") counts as success.
     pub async fn broadcast(&self, raw_hex: &str) -> std::result::Result<String, String> {
-        match self.core.rpc.call("sendrawtransaction", json!([raw_hex])).await {
+        match self.core.rpc.call_once("sendrawtransaction", json!([raw_hex])).await {
             Ok(Value::String(txid)) => {
-                self.core.poke.notify_one();
+                self.after_accept(&txid).await;
                 Ok(txid)
             }
             Ok(_) => Err("node returned no transaction id".into()),
+            Err(RpcError::Node(e)) if is_already_known(&e) => {
+                match hex::decode(raw_hex).ok().and_then(|raw| parse_transaction(&raw).ok()) {
+                    Some((_, id)) => {
+                        let txid = to_display_hex(&id);
+                        self.after_accept(&txid).await;
+                        Ok(txid)
+                    }
+                    None => Err(e.message),
+                }
+            }
             Err(RpcError::Node(e)) => Err(e.message),
+            Err(RpcError::Unreachable(_)) => {
+                Err("no answer from the node; the transaction may or may not have been sent".into())
+            }
             Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// The node took a transaction: index it now instead of at the next mempool cycle.
+    async fn after_accept(&self, txid: &str) {
+        self.core.poke.notify_one();
+        let Some(id) = from_display_hex(txid) else {
+            return;
+        };
+        match crate::mempool::fetch_now(&self.core, &id).await {
+            Ok(changed) if !changed.is_empty() => self.core.emit(ChainEvent::ScriptsChanged(changed)),
+            Ok(_) => {}
+            Err(e) => tracing::debug!("fetching a broadcast transaction: {e}"),
         }
     }
 
@@ -375,4 +429,38 @@ impl Chain {
     pub fn subscribe(&self) -> broadcast::Receiver<ChainEvent> {
         self.core.events.subscribe()
     }
+
+    /// Follows [`Chain::is_ready`]; the listener opens and closes with it.
+    pub fn ready_watch(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.core.shared.ready_watch()
+    }
+
+    /// True when the script has more than `limit` created or spent rows. Reads at most
+    /// `limit + 1` keys, so a script with a huge history costs nothing to refuse.
+    pub fn script_rows_exceed(&self, script_hash: &Hash, limit: usize) -> Result<bool> {
+        let mut rows = 0usize;
+        for tag in [b's', b'd'] {
+            let mut prefix = [0u8; 33];
+            prefix[0] = tag;
+            prefix[1..].copy_from_slice(script_hash);
+            for item in self.core.store.scan_prefix(&prefix) {
+                item?;
+                rows += 1;
+                if rows > limit {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn is_not_found(e: &crate::rpc::RpcErrorObj) -> bool {
+    e.code == -5 || e.message.to_ascii_lowercase().contains("not found")
+}
+
+/// The node's "I already have that transaction" answers.
+fn is_already_known(e: &crate::rpc::RpcErrorObj) -> bool {
+    let text = e.message.to_ascii_lowercase().replace('-', " ");
+    text.contains("already in mempool") || text.contains("already known")
 }

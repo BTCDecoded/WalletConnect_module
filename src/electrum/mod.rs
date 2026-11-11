@@ -16,13 +16,23 @@ use crate::status::{ClientInfo, Shared, unix_now};
 use blvm_protocol::Hash;
 use protocol::RpcError;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const MAX_LINE: usize = 4 * 1024 * 1024;
 pub const MAX_SUBSCRIPTIONS: usize = 20_000;
 pub const MAX_HEADERS: u64 = 2016;
+/// Most history entries (confirmed plus unconfirmed) one script hash may have before the server
+/// refuses to answer for it (`get_history`, `get_mempool`, `listunspent`, `get_balance`,
+/// `subscribe`).
+pub const MAX_HISTORY: usize = 20_000;
+/// Longest batch of requests in one line; a longer one gets a single error.
+pub const MAX_BATCH_ITEMS: usize = 100;
+/// A session may name a different `cp_height` this often per minute.
+pub const CP_CHANGES_PER_MINUTE: usize = 6;
+/// Merkle trees over the headers kept for checkpoint proofs.
+const TREE_CACHE: usize = 3;
 pub const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Where a peer connects from, for the client list.
@@ -62,18 +72,31 @@ pub struct Hub {
     max_clients: usize,
     registry: Mutex<Registry>,
     listening: AtomicBool,
-    tree: Mutex<Option<TreeCache>>,
+    /// Newest first, at most [`TREE_CACHE`].
+    trees: Mutex<VecDeque<TreeCache>>,
+    /// History entries per script hash (see [`MAX_HISTORY`]).
+    pub max_history: usize,
 }
 
 impl Hub {
     pub fn new(chain: Chain, shared: Arc<Shared>, max_clients: usize) -> Arc<Hub> {
+        Self::with_max_history(chain, shared, max_clients, MAX_HISTORY)
+    }
+
+    pub fn with_max_history(
+        chain: Chain,
+        shared: Arc<Shared>,
+        max_clients: usize,
+        max_history: usize,
+    ) -> Arc<Hub> {
         Arc::new(Hub {
             chain,
             shared,
             max_clients,
             registry: Mutex::new(Registry { next_id: 1, clients: Vec::new() }),
             listening: AtomicBool::new(false),
-            tree: Mutex::new(None),
+            trees: Mutex::new(VecDeque::new()),
+            max_history,
         })
     }
 
@@ -137,18 +160,19 @@ impl Hub {
         self.registry().clients.len()
     }
 
-    /// Levels of the merkle tree over header hashes `0..=cp_height` (the last tree is cached).
-    /// Blocking: reads every header the first time.
+    /// Levels of the merkle tree over header hashes `0..=cp_height` (the last few trees are
+    /// cached). Blocking: reads every header the first time. The tree is built without any lock
+    /// held, so a slow build does not stop other sessions.
     pub fn header_tree(&self, cp_height: u64) -> Result<Arc<Vec<Vec<Hash>>>, RpcError> {
-        let mut cache = self.tree.lock().unwrap_or_else(|p| p.into_inner());
         let cp_header = self
             .chain
             .header(cp_height)
             .map_err(index_err)?
             .ok_or_else(|| RpcError::bad_request(format!("cp_height {cp_height} is above the indexed tip")))?;
         let cp_hash = crate::block::header_hash(&cp_header);
-        if let Some(entry) = cache.as_ref() {
-            if entry.cp_height == cp_height && entry.cp_hash == cp_hash {
+        {
+            let cache = self.trees.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = cache.iter().find(|e| e.cp_height == cp_height && e.cp_hash == cp_hash) {
                 return Ok(entry.levels.clone());
             }
         }
@@ -162,8 +186,16 @@ impl Hub {
             leaves.push(crate::block::header_hash(&header));
         }
         let levels = Arc::new(merkle::levels(&leaves));
-        *cache = Some(TreeCache { cp_height, cp_hash, levels: levels.clone() });
+        let mut cache = self.trees.lock().unwrap_or_else(|p| p.into_inner());
+        cache.retain(|e| !(e.cp_height == cp_height && e.cp_hash == cp_hash));
+        cache.push_front(TreeCache { cp_height, cp_hash, levels: levels.clone() });
+        cache.truncate(TREE_CACHE);
         Ok(levels)
+    }
+
+    #[cfg(test)]
+    pub fn cached_trees(&self) -> Vec<u64> {
+        self.trees.lock().unwrap().iter().map(|e| e.cp_height).collect()
     }
 }
 
@@ -192,8 +224,24 @@ pub struct History {
     pub mempool: Vec<(String, i64, u64)>,
 }
 
+/// Refuse a script whose history is larger than `max_entries` before reading it. The row count
+/// is checked first (cheap, bounded), the exact entry count after the read.
+pub fn guard_history_size(chain: &Chain, script_hash: &Hash, max_entries: usize) -> Result<(), RpcError> {
+    // A transaction can create or spend several outputs of one script, so rows outnumber
+    // entries; allow a margin before the exact check.
+    if chain.script_rows_exceed(script_hash, max_entries.saturating_mul(4)).map_err(index_err)? {
+        return Err(history_too_large());
+    }
+    Ok(())
+}
+
+pub fn history_too_large() -> RpcError {
+    RpcError::bad_request("history too large")
+}
+
 impl History {
-    pub fn read(chain: &Chain, script_hash: &Hash) -> Result<History, RpcError> {
+    pub fn read(chain: &Chain, script_hash: &Hash, max_entries: usize) -> Result<History, RpcError> {
+        guard_history_size(chain, script_hash, max_entries)?;
         let confirmed: Vec<(String, u64)> = chain
             .confirmed_history(script_hash)
             .map_err(index_err)?
@@ -210,6 +258,9 @@ impl History {
             .filter(|(tx, _, _)| !known.contains(tx.as_str()))
             .collect();
         mempool.sort();
+        if confirmed.len() + mempool.len() > max_entries {
+            return Err(history_too_large());
+        }
         Ok(History { confirmed, mempool })
     }
 

@@ -2,7 +2,10 @@
 
 use super::protocol::{Params, RpcError};
 use super::session::{Session, Sub};
-use super::{History, MAX_HEADERS, MAX_SUBSCRIPTIONS, blocking, header_json, index_err, merkle};
+use super::{
+    History, MAX_HEADERS, MAX_SUBSCRIPTIONS, blocking, guard_history_size, header_json,
+    history_too_large, index_err, merkle,
+};
 use crate::block::{from_display_hex, header_hash, to_display_hex};
 use crate::status::VERSION;
 use blvm_protocol::Hash;
@@ -29,9 +32,10 @@ pub fn accepts_version(offer: Option<&Value>) -> Result<bool, RpcError> {
     let ours = parse_version(PROTOCOL).expect("constant");
     let (min, max) = match offer {
         None => return Ok(true),
+        // One version string: `1.4` or `1.4.x` (some wallets send `1.4.2`) is ours.
         Some(Value::String(v)) => {
             let v = parse_version(v).ok_or_else(bad)?;
-            (v, v)
+            return Ok(v[0] == ours[0] && v[1] == ours[1]);
         }
         Some(Value::Array(pair)) if pair.len() == 2 => {
             let min = parse_version(pair[0].as_str().ok_or_else(bad)?).ok_or_else(bad)?;
@@ -97,14 +101,27 @@ pub async fn dispatch(s: &mut Session, method: &str, params: Value) -> Result<Va
         "blockchain.scripthash.get_balance" => {
             let (hash, _) = scripthash(&p, 0)?;
             let chain = s.hub.chain.clone();
-            let (confirmed, unconfirmed) =
-                blocking(move || chain.balance(&hash).map_err(index_err)).await?;
+            let max = s.hub.max_history;
+            let (confirmed, unconfirmed) = blocking(move || {
+                guard_history_size(&chain, &hash, max)?;
+                chain.balance(&hash).map_err(index_err)
+            })
+            .await?;
             Ok(json!({"confirmed": confirmed, "unconfirmed": unconfirmed}))
         }
         "blockchain.scripthash.listunspent" => {
             let (hash, _) = scripthash(&p, 0)?;
             let chain = s.hub.chain.clone();
-            let list = blocking(move || chain.unspent(&hash).map_err(index_err)).await?;
+            let max = s.hub.max_history;
+            let list = blocking(move || {
+                guard_history_size(&chain, &hash, max)?;
+                let list = chain.unspent(&hash).map_err(index_err)?;
+                if list.len() > max {
+                    return Err(history_too_large());
+                }
+                Ok(list)
+            })
+            .await?;
             Ok(Value::Array(
                 list.iter()
                     .map(|u| {
@@ -166,9 +183,10 @@ async fn headers_subscribe(s: &mut Session) -> Result<Value, RpcError> {
     Ok(header_json(height, &header))
 }
 
-async fn block_header(s: &Session, p: &Params) -> Result<Value, RpcError> {
+async fn block_header(s: &mut Session, p: &Params) -> Result<Value, RpcError> {
     let height = p.uint(0, "height")?;
     let cp = p.opt_uint(1, "cp_height", 0)?;
+    s.check_cp(cp, std::time::Instant::now())?;
     let hub = s.hub.clone();
     blocking(move || {
         let header = hub
@@ -190,10 +208,11 @@ async fn block_header(s: &Session, p: &Params) -> Result<Value, RpcError> {
     .await
 }
 
-async fn block_headers(s: &Session, p: &Params) -> Result<Value, RpcError> {
+async fn block_headers(s: &mut Session, p: &Params) -> Result<Value, RpcError> {
     let start = p.uint(0, "start_height")?;
     let count = p.uint(1, "count")?.min(MAX_HEADERS);
     let cp = p.opt_uint(2, "cp_height", 0)?;
+    s.check_cp(cp, std::time::Instant::now())?;
     let hub = s.hub.clone();
     blocking(move || {
         let headers = hub.chain.headers(start, count as u32).map_err(index_err)?;
@@ -227,7 +246,8 @@ async fn estimate_fee(s: &Session, p: &Params) -> Result<Value, RpcError> {
 
 async fn read_history(s: &Session, hash: Hash) -> Result<History, RpcError> {
     let chain = s.hub.chain.clone();
-    blocking(move || History::read(&chain, &hash)).await
+    let max = s.hub.max_history;
+    blocking(move || History::read(&chain, &hash, max)).await
 }
 
 async fn scripthash_subscribe(s: &mut Session, p: &Params) -> Result<Value, RpcError> {
@@ -315,6 +335,13 @@ mod tests {
         assert!(!accepts_version(Some(&json!(["1.1", "1.3"]))).unwrap());
         assert!(!accepts_version(Some(&json!(["1.5", "1.6"]))).unwrap());
         assert!(!accepts_version(Some(&json!("1.2"))).unwrap());
+        // A single version string: 1.4 or 1.4.x. Lists stay as they are.
+        for ok in ["1.4", "1.4.0", "1.4.2", "1.4.10"] {
+            assert!(accepts_version(Some(&json!(ok))).unwrap(), "{ok}");
+        }
+        for no in ["1.5", "1.3.9", "2.4", "1", "1.4.2.1"] {
+            assert!(!accepts_version(Some(&json!(no))).unwrap_or(false), "{no}");
+        }
         assert!(accepts_version(Some(&json!(7))).is_err());
         assert!(accepts_version(Some(&json!(["x", "1.4"]))).is_err());
         assert_eq!(clean_client_name("Spar\u{7}row \u{e9}1.2"), "Sparrow 1.2");

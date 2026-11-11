@@ -9,6 +9,8 @@ use blvm_protocol::{
     Block, BlockHeader, Hash, OutPoint, Transaction, TransactionInput, TransactionOutput,
 };
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -97,6 +99,14 @@ pub struct FakeNode {
     pub mempool: Mutex<Vec<(Hash, Vec<u8>)>>,
     pub sent: Mutex<Vec<String>>,
     pub methods: Mutex<Vec<String>>,
+    /// Methods that answer with this node error (code, message) instead of their normal result.
+    pub forced: Mutex<HashMap<String, (i64, String)>>,
+    /// Methods whose request never gets an answer (a dropped connection).
+    pub dropped: Mutex<HashSet<String>>,
+    /// `getblockchaininfo` answers with this `initialblockdownload` value (unknown method if unset).
+    pub ibd: Mutex<Option<bool>>,
+    /// Yield to the scheduler before answering, so concurrent callers interleave.
+    pub slow: AtomicBool,
 }
 
 impl FakeNode {
@@ -138,6 +148,15 @@ impl FakeNode {
         let err = |code: i64, message: &str| {
             json!({"jsonrpc":"2.0","error":{"code":code,"message":message},"id":id})
         };
+        if let Some((code, message)) = self.forced.lock().unwrap().get(&method) {
+            return err(*code, message);
+        }
+        if method == "getblockchaininfo" {
+            return match *self.ibd.lock().unwrap() {
+                Some(ibd) => ok(json!({"initialblockdownload": ibd})),
+                None => err(-32601, "Method not found"),
+            };
+        }
         let chain = self.chain.lock().unwrap();
         match method.as_str() {
             "getblockcount" => ok(json!(chain.len() - 1)),
@@ -184,8 +203,17 @@ impl FakeNode {
                 if text == "bad" {
                     return err(-26, "bad-txns-inputs-missingorspent");
                 }
-                self.sent.lock().unwrap().push(text);
-                ok(json!("ab".repeat(32)))
+                self.sent.lock().unwrap().push(text.clone());
+                // A real transaction enters the node's mempool and comes back under its own id.
+                let parsed = hex::decode(&text).ok().and_then(|raw| crate::block::parse_transaction(&raw).ok());
+                match parsed {
+                    Some((_, id)) => {
+                        let raw = hex::decode(&text).unwrap();
+                        self.mempool.lock().unwrap().push((id, raw));
+                        ok(json!(to_display_hex(&id)))
+                    }
+                    None => ok(json!("ab".repeat(32))),
+                }
             }
             "estimatesmartfee" => ok(json!({"feerate": 0.0001, "blocks": 2})),
             _ => err(-32601, "Method not found"),
@@ -197,10 +225,27 @@ impl FakeNode {
 impl Transport for Arc<FakeNode> {
     async fn post(&self, body: &[u8]) -> Result<HttpReply, TransportError> {
         let request: Value = serde_json::from_slice(body).map_err(|e| TransportError::Io(e.to_string()))?;
+        if self.slow.load(Ordering::Relaxed) {
+            tokio::task::yield_now().await;
+        }
+        if let Some(call) = request.as_object().and_then(|c| c.get("method")).and_then(Value::as_str) {
+            if self.dropped.lock().unwrap().contains(call) {
+                self.methods.lock().unwrap().push(call.to_string());
+                return Err(TransportError::Io("connection reset".into()));
+            }
+        }
         let answer = match &request {
             Value::Array(items) => Value::Array(items.iter().map(|r| self.handle(r)).collect()),
             single => self.handle(single),
         };
         Ok(HttpReply { status: 200, body: serde_json::to_vec(&answer).unwrap() })
     }
+}
+
+/// A core over a fresh database and the fake node.
+pub fn new_core(node: &Arc<FakeNode>) -> (Arc<crate::chain::Core>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(crate::store::SledStore::open(dir.path()).unwrap());
+    let core = crate::chain::Core::new(store, node.client(), Arc::new(crate::status::Shared::new()));
+    (core, dir)
 }

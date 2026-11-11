@@ -90,44 +90,72 @@ impl ElectrumServer {
     }
 }
 
+/// Wait until the ready flag is `want`; `false` when the flag's source is gone.
+async fn until(ready: &mut watch::Receiver<bool>, want: bool) -> bool {
+    ready.wait_for(|r| *r == want).await.is_ok()
+}
+
 async fn serve(
     chain: Chain,
     hub: Arc<Hub>,
     config: ElectrumConfig,
     listener: Option<TcpListener>,
     peer_override: Option<IpAddr>,
-    stop: watch::Receiver<bool>,
+    mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
-    // A half-built index would show wrong balances: wait until it has reached the tip.
-    while !chain.is_ready() {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    let listener = match listener {
-        Some(l) => l,
-        None => TcpListener::bind(&config.listen)
-            .await
-            .with_context(|| format!("binding {}", config.listen))?,
-    };
-    hub.set_listening(true);
-    tracing::info!("electrum server listening (scope {})", config.scope.as_str());
+    let mut ready = chain.ready_watch();
+    let mut first_listener = listener;
+    // One round per time the index is ready: the port is open only while it is. When the index
+    // stops being ready (it no longer matches the node) the port closes and every client is
+    // dropped; it opens again once the index is ready again.
     loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(pair) => pair,
-            Err(e) => {
-                tracing::warn!("accept failed: {}", e.kind());
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
-            }
-        };
-        let origin = classify(peer_override.unwrap_or_else(|| peer.ip()));
-        if !allowed(config.scope, origin) {
-            continue; // dropped at once, no reply
+        // A half-built index would show wrong balances: wait until it has reached the tip.
+        tokio::select! {
+            alive = until(&mut ready, true) => { if !alive { return Ok(()); } }
+            _ = stop.changed() => return Ok(()),
         }
-        let Some(id) = hub.add_client(origin) else {
-            continue; // at max_clients
+        let listener = match first_listener.take() {
+            Some(l) => l,
+            None => TcpListener::bind(&config.listen)
+                .await
+                .with_context(|| format!("binding {}", config.listen))?,
         };
-        tracing::info!("client connected from {}", origin.as_str());
-        tokio::spawn(session::run(stream, hub.clone(), id, stop.clone()));
+        // Sessions of this round end when this sender is dropped or fires.
+        let (round_tx, round_rx) = watch::channel(false);
+        hub.set_listening(true);
+        tracing::info!("electrum server listening (scope {})", config.scope.as_str());
+        loop {
+            let (stream, peer) = tokio::select! {
+                accepted = listener.accept() => match accepted {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        tracing::warn!("accept failed: {}", e.kind());
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                },
+                alive = until(&mut ready, false) => {
+                    if !alive {
+                        return Ok(());
+                    }
+                    break;
+                }
+                _ = stop.changed() => return Ok(()),
+            };
+            let origin = classify(peer_override.unwrap_or_else(|| peer.ip()));
+            if !allowed(config.scope, origin) {
+                continue; // dropped at once, no reply
+            }
+            let Some(id) = hub.add_client(origin) else {
+                continue; // at max_clients
+            };
+            tracing::info!("client connected from {}", origin.as_str());
+            tokio::spawn(session::run(stream, hub.clone(), id, round_rx.clone()));
+        }
+        drop(listener);
+        let _ = round_tx.send(true);
+        hub.set_listening(false);
+        tracing::warn!("electrum server closed: the index is not ready");
     }
 }
 
@@ -248,7 +276,7 @@ mod tests {
     async fn serve_on(r: &Rig, scope: Scope, max_clients: usize, peer: Option<IpAddr>) -> (ElectrumServer, std::net::SocketAddr) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let config = ElectrumConfig { listen: addr.to_string(), scope, max_clients };
+        let config = ElectrumConfig { listen: addr.to_string(), scope, max_clients, ..ElectrumConfig::default() };
         let server = ElectrumServer::spawn_with(r.chain.clone(), r.shared.clone(), config, Some(listener), peer);
         (server, addr)
     }
@@ -374,6 +402,33 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut text)).await,
             Ok(Ok(0)) | Ok(Err(_))
         )
+    }
+
+    #[tokio::test]
+    async fn a_fatal_index_error_closes_the_port_and_drops_clients() {
+        let r = rig(extend([0; 32], 0, 6, 0));
+        r.syncer.step(true, false).await.unwrap();
+        r.syncer.step(false, false).await.unwrap();
+        let (server, addr) = serve_on(&r, Scope::Device, 4, None).await;
+        wait_listening(&r.shared).await;
+        let mut c = Client::connect(addr).await;
+        assert_eq!(c.call("server.ping", json!([])).await["result"], Value::Null);
+
+        // The node now follows a chain that shares nothing with the index.
+        *r.node.chain.lock().unwrap() = extend([0; 32], 0, 6, 5);
+        let e = r.syncer.step(false, false).await.unwrap_err();
+        r.syncer.report(&e);
+        assert!(c.line().await.is_none(), "the client is dropped");
+        for _ in 0..200 {
+            if !r.shared.snapshot().electrum_listening {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!r.shared.snapshot().electrum_listening);
+        assert!(TcpStream::connect(addr).await.is_err(), "the port is closed");
+        assert_eq!(r.shared.snapshot().state(), "error");
+        server.stop().await;
     }
 
     #[tokio::test]

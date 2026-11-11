@@ -35,6 +35,10 @@ pub struct SyncTuning {
     /// A fork deeper than this is not repaired by the gateway.
     pub max_reorg: u64,
     pub error_wait: Duration,
+    /// Wait after a fatal error (the index must be rebuilt): the node is asked only rarely.
+    pub fatal_wait: Duration,
+    /// Become ready even while the node itself reports initial block download.
+    pub serve_during_node_sync: bool,
 }
 
 impl Default for SyncTuning {
@@ -46,9 +50,24 @@ impl Default for SyncTuning {
             window_bytes: 24 * 1024 * 1024,
             max_reorg: 1000,
             error_wait: Duration::from_secs(10),
+            fatal_wait: Duration::from_secs(60),
+            serve_during_node_sync: false,
         }
     }
 }
+
+/// An error the gateway cannot get out of by itself (the index must be rebuilt). The listener
+/// closes and the state is `error`; an unreachable node, by contrast, only pauses sync.
+#[derive(Debug)]
+pub struct FatalSync(pub String);
+
+impl std::fmt::Display for FatalSync {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for FatalSync {}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Step {
@@ -130,8 +149,17 @@ impl Syncer {
         }
     }
 
+    /// Rows of unconfirmed transactions are in the database but not in memory after a restart:
+    /// drop them, the first mempool refresh fetches what the node still has.
+    pub fn start_clean(&self) {
+        if let Err(e) = mempool::reset(&self.core) {
+            tracing::warn!("sync: could not clear old unconfirmed rows: {}", scrub(&format!("{e:#}")));
+        }
+    }
+
     /// Run until the task is dropped.
     pub async fn run(&self) {
+        self.start_clean();
         if let Ok(Some((height, _))) = header_tip_with(&*self.core.store) {
             self.core.shared.update(|p| p.indexed_height = Some(height));
         }
@@ -152,9 +180,13 @@ impl Syncer {
                 Err(e) => {
                     self.report(&e);
                     first = true;
-                    match e.downcast_ref::<RpcError>() {
-                        Some(RpcError::Unreachable(_) | RpcError::Auth) => self.tuning.poll,
-                        _ => self.tuning.error_wait,
+                    if e.downcast_ref::<FatalSync>().is_some() {
+                        self.tuning.fatal_wait
+                    } else {
+                        match e.downcast_ref::<RpcError>() {
+                            Some(RpcError::Unreachable(_) | RpcError::Auth) => self.tuning.poll,
+                            _ => self.tuning.error_wait,
+                        }
                     }
                 }
             };
@@ -165,15 +197,20 @@ impl Syncer {
         }
     }
 
-    fn report(&self, e: &anyhow::Error) {
+    pub fn report(&self, e: &anyhow::Error) {
         let text = scrub(&format!("{e:#}"));
         let unreachable = matches!(
             e.downcast_ref::<RpcError>(),
             Some(RpcError::Unreachable(_) | RpcError::Auth)
         );
+        let fatal = e.downcast_ref::<FatalSync>().is_some();
         tracing::warn!("sync: {text}");
         self.core.shared.update(|p| {
             p.error = Some(text);
+            if fatal {
+                // Wallets must not be served from an index that does not match the node.
+                p.ready_latched = false;
+            }
             if unreachable {
                 p.node_reachable = false;
                 p.phase = Phase::WaitingForNode;
@@ -191,6 +228,7 @@ impl Syncer {
             let local = header_tip_with(&*core.store)?;
             if let Some((height, header)) = local {
                 if header_hash(&header) == best {
+                    let allow = self.may_become_ready().await;
                     core.shared.update(|p| {
                         p.node_reachable = true;
                         p.error = None;
@@ -198,9 +236,14 @@ impl Syncer {
                         p.target_height = height;
                         p.indexed_height = Some(height);
                         p.phase = Phase::Following;
-                        p.ready_latched = true;
+                        if allow {
+                            p.ready_latched = true;
+                        }
                     });
-                    self.maybe_mempool(force_mempool).await?;
+                    if self.maybe_mempool(force_mempool).await? {
+                        // Transactions are still waiting to be fetched: come back at once.
+                        return Ok(Step::Worked);
+                    }
                     return Ok(Step::Idle);
                 }
             }
@@ -209,20 +252,41 @@ impl Syncer {
         Ok(Step::Worked)
     }
 
-    async fn maybe_mempool(&self, force: bool) -> Result<()> {
+    /// Refresh the mempool when due. `true` when unfetched transactions remain.
+    async fn maybe_mempool(&self, force: bool) -> Result<bool> {
+        let backlog = self.core.mempool.read().unwrap_or_else(|p| p.into_inner()).backlog;
         let due = {
             let timers = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            force || timers.last_mempool.is_none_or(|t| t.elapsed() >= self.tuning.mempool_every)
+            force
+                || backlog
+                || timers.last_mempool.is_none_or(|t| t.elapsed() >= self.tuning.mempool_every)
         };
         if !due {
-            return Ok(());
+            return Ok(false);
         }
         let changed = mempool::refresh(&self.core).await?;
         self.state.lock().unwrap_or_else(|p| p.into_inner()).last_mempool = Some(Instant::now());
         if !changed.is_empty() {
             self.core.emit(ChainEvent::ScriptsChanged(changed));
         }
-        Ok(())
+        Ok(self.core.mempool.read().unwrap_or_else(|p| p.into_inner()).backlog)
+    }
+
+    /// May the index be declared ready? Not while the node itself reports initial block
+    /// download (its own chain is incomplete then), unless `serve_during_node_sync` is set. An
+    /// answer without the field, or a failed call, does not hold readiness back. Asked only
+    /// until the first time the index is ready.
+    async fn may_become_ready(&self) -> bool {
+        if self.core.shared.snapshot().ready_latched {
+            return true;
+        }
+        let syncing = match self.core.rpc.call("getblockchaininfo", json!([])).await {
+            Ok(info) => info.get("initialblockdownload").and_then(Value::as_bool),
+            Err(_) => None,
+        };
+        let syncing = syncing == Some(true);
+        self.core.shared.update(|p| p.node_syncing = syncing);
+        !syncing || self.tuning.serve_during_node_sync
     }
 
     async fn node_hash(&self, method: &str, params: Value) -> Result<Hash> {
@@ -269,9 +333,12 @@ impl Syncer {
             }
         };
         if start > height {
+            let allow = self.may_become_ready().await;
             core.shared.update(|p| {
                 p.phase = Phase::Following;
-                p.ready_latched = true;
+                if allow {
+                    p.ready_latched = true;
+                }
                 p.indexed_height = Some(start - 1);
             });
             return Ok(());
@@ -312,10 +379,14 @@ impl Syncer {
                 break h;
             }
             if low == 0 {
-                bail!("the index does not match the node chain: rebuild the index");
+                return Err(FatalSync("the index does not match the node chain: rebuild the index".into()).into());
             }
             if from - low >= self.tuning.max_reorg {
-                bail!("reorganization deeper than {} blocks: rebuild the index", self.tuning.max_reorg);
+                return Err(FatalSync(format!(
+                    "reorganization deeper than {} blocks: rebuild the index",
+                    self.tuning.max_reorg
+                ))
+                .into());
             }
             top = low - 1;
         };
@@ -376,7 +447,7 @@ impl Syncer {
                         return Ok(());
                     }
                     WindowOutcome::Done { count, last_height, last_header, changed, txids } => {
-                        self.after_window(count, last_height, last_header, changed, txids);
+                        self.after_window(count, last_height, last_header, changed, txids).await;
                     }
                 }
             }
@@ -387,18 +458,40 @@ impl Syncer {
         outcome
     }
 
-    fn after_window(
+    async fn after_window(
         &self,
         count: usize,
         last_height: u64,
         last_header: Header,
-        changed: Vec<Hash>,
+        mut changed: Vec<Hash>,
         txids: Vec<Hash>,
     ) {
         let core = &self.core;
         if !txids.is_empty() {
-            core.mempool.write().unwrap_or_else(|p| p.into_inner()).on_block(&txids);
+            // Confirmed transactions leave the unconfirmed set; their unconfirmed children get
+            // their rows again (see `mempool::after_block`). Off the async threads: it is
+            // database work.
+            let work = core.clone();
+            let result = tokio::task::spawn_blocking(move || mempool::after_block(&work, &txids)).await;
+            match result {
+                Ok(Ok(more)) => changed.extend(more),
+                other => {
+                    let why = match other {
+                        Ok(Err(e)) => scrub(&format!("{e:#}")),
+                        _ => "task stopped".into(),
+                    };
+                    tracing::warn!("sync: unconfirmed rows after a block: {why}; starting them over");
+                    match mempool::reset(core) {
+                        Ok(more) => changed.extend(more),
+                        Err(e) => tracing::warn!("sync: reset failed: {}", scrub(&format!("{e:#}"))),
+                    }
+                }
+            }
+            changed.sort_unstable();
+            changed.dedup();
         }
+        let reaches_tip = last_height >= core.shared.snapshot().target_height;
+        let allow = reaches_tip && self.may_become_ready().await;
         let (log_line, ready) = {
             let mut timers = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let seconds = timers.last_window.elapsed().as_secs_f64().max(0.001);
@@ -412,7 +505,9 @@ impl Syncer {
                 p.indexed_height = Some(last_height);
                 p.blocks_per_s = if p.blocks_per_s <= 0.0 { sample } else { 0.7 * p.blocks_per_s + 0.3 * sample };
                 if last_height >= p.target_height {
-                    p.ready_latched = true;
+                    if allow {
+                        p.ready_latched = true;
+                    }
                     p.phase = Phase::Following;
                 }
                 p.clone()
@@ -559,6 +654,7 @@ fn index_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block::to_display_hex;
     use crate::chain::{Chain, TxState};
     use crate::status::Shared;
     use crate::store::SledStore;
@@ -764,6 +860,293 @@ mod tests {
         let e = syncer.step(true, false).await.unwrap_err();
         syncer.report(&e);
         assert_eq!(core.shared.snapshot().state(), "node_unreachable");
+    }
+
+    /// A chain with one coinbase output `value` to S1 in a mempool transaction: the tx has no
+    /// real inputs, so its fee is known at once.
+    fn free_tx(n: u64) -> (Hash, Vec<u8>) {
+        let t = tx(1000 + n, &[], &[(10, S1)]);
+        (txid(&t), raw_tx(&t))
+    }
+
+    fn changed_scripts(events: &mut tokio::sync::broadcast::Receiver<ChainEvent>) -> HashSet<Hash> {
+        let mut changed = HashSet::new();
+        while let Ok(event) = events.try_recv() {
+            if let ChainEvent::ScriptsChanged(list) = event {
+                changed.extend(list);
+            }
+        }
+        changed
+    }
+
+    async fn synced(blocks: usize) -> Rig {
+        let r = rig(base(blocks as u64));
+        r.syncer.step(true, false).await.unwrap();
+        r.syncer.step(false, false).await.unwrap();
+        r
+    }
+
+    fn coinbase_of(r: &Rig, height: usize) -> Hash {
+        parse_block(&r.node.chain.lock().unwrap()[height]).unwrap().txids[0]
+    }
+
+    #[tokio::test]
+    async fn leftover_mempool_rows_are_dropped_at_start() {
+        let r = synced(3).await;
+        let t1 = tx(100, &[(coinbase_of(&r, 1), 0)], &[(30, S1), (19, S2)]);
+        r.node.mempool.lock().unwrap().push((txid(&t1), raw_tx(&t1)));
+        r.syncer.step(false, true).await.unwrap();
+        assert_eq!(r.chain.mempool_entries(&sh(S1)).unwrap().len(), 1);
+
+        // The gateway restarts (new memory, same database) and the node has dropped the tx.
+        r.node.mempool.lock().unwrap().clear();
+        let core = Core::new(r.core.store.clone(), r.node.client(), Arc::new(Shared::new()));
+        let chain = Chain::new(core.clone());
+        let syncer = Syncer::new(core, Arc::new(AtomicBool::new(false)), SyncTuning::default());
+        assert_eq!(chain.mempool_entries(&sh(S1)).unwrap().len(), 1, "the row outlives the restart");
+        syncer.start_clean();
+        assert!(chain.mempool_entries(&sh(S1)).unwrap().is_empty());
+        assert!(chain.mempool_entries(&sh(S2)).unwrap().is_empty());
+        assert_eq!(chain.balance(&sh(S1)).unwrap(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn child_of_a_confirmed_parent_stays_in_the_owner_history() {
+        let r = synced(3).await;
+        let t1 = tx(100, &[(coinbase_of(&r, 1), 0)], &[(30, S1), (19, S2)]);
+        let t2 = tx(101, &[(txid(&t1), 0)], &[(29, S3)]);
+        {
+            let mut pool = r.node.mempool.lock().unwrap();
+            pool.push((txid(&t1), raw_tx(&t1)));
+            pool.push((txid(&t2), raw_tx(&t2)));
+        }
+        r.syncer.step(false, true).await.unwrap();
+        let before = crate::electrum::History::read(&r.chain, &sh(S1), 100).unwrap();
+        assert_eq!(before.mempool.len(), 2);
+        let height_of = |id: &Hash| before.mempool.iter().find(|e| e.0 == to_display_hex(id)).map(|e| e.1);
+        assert_eq!((height_of(&txid(&t1)), height_of(&txid(&t2))), (Some(0), Some(-1)));
+
+        // T1 confirms, T2 stays in the mempool.
+        let prev = block_hash(&r.node.chain.lock().unwrap()[2]);
+        r.node.push(mk_block(prev, 77, vec![tx(77, &[], &[(50, S0)]), t1.clone()]));
+        r.node.mempool.lock().unwrap().retain(|(id, _)| *id == txid(&t2));
+        let mut events = r.chain.subscribe();
+        assert_eq!(r.syncer.step(false, false).await.unwrap(), Step::Worked);
+
+        let history = crate::electrum::History::read(&r.chain, &sh(S1), 100).unwrap();
+        assert_eq!(history.confirmed, vec![(to_display_hex(&txid(&t1)), 3)]);
+        assert_eq!(history.mempool.len(), 1, "the child is listed under the parent owner");
+        assert_eq!((history.mempool[0].0.clone(), history.mempool[0].1), (to_display_hex(&txid(&t2)), 0));
+        assert_eq!(r.chain.balance(&sh(S1)).unwrap(), (30, -30));
+        assert!(r.chain.unspent(&sh(S1)).unwrap().is_empty());
+        let s3 = r.chain.unspent(&sh(S3)).unwrap();
+        assert_eq!((s3.len(), s3[0].value, s3[0].height), (1, 29, 0));
+        let changed = changed_scripts(&mut events);
+        assert!(changed.contains(&sh(S1)), "the owner is told: the child moved from -1 to 0");
+        assert!(changed.contains(&sh(S3)));
+    }
+
+    #[tokio::test]
+    async fn dropped_child_of_an_unconfirmed_parent_notifies_the_parent_owner() {
+        let r = synced(3).await;
+        let t1 = tx(100, &[(coinbase_of(&r, 1), 0)], &[(30, S1), (19, S2)]);
+        let t2 = tx(101, &[(txid(&t1), 0)], &[(29, S3)]);
+        {
+            let mut pool = r.node.mempool.lock().unwrap();
+            pool.push((txid(&t1), raw_tx(&t1)));
+            pool.push((txid(&t2), raw_tx(&t2)));
+        }
+        r.syncer.step(false, true).await.unwrap();
+        let mut events = r.chain.subscribe();
+        r.node.mempool.lock().unwrap().retain(|(id, _)| *id != txid(&t2));
+        r.syncer.step(false, true).await.unwrap();
+        let changed = changed_scripts(&mut events);
+        assert!(changed.contains(&sh(S1)), "S1 owned the spent output");
+        assert!(changed.contains(&sh(S3)));
+        assert_eq!(r.chain.mempool_entries(&sh(S1)).unwrap().len(), 1);
+
+        // The parent goes while a child stays (a replaced parent): the child's scripts are told.
+        r.node.mempool.lock().unwrap().push((txid(&t2), raw_tx(&t2)));
+        r.syncer.step(false, true).await.unwrap();
+        let _ = changed_scripts(&mut events);
+        r.node.mempool.lock().unwrap().retain(|(id, _)| *id == txid(&t2));
+        r.syncer.step(false, true).await.unwrap();
+        let changed = changed_scripts(&mut events);
+        assert!(changed.contains(&sh(S3)), "the child lost its unconfirmed parent");
+    }
+
+    #[tokio::test]
+    async fn a_transient_node_error_does_not_skip_a_transaction() {
+        let r = synced(3).await;
+        let (id, raw) = free_tx(1);
+        r.node.mempool.lock().unwrap().push((id, raw));
+        r.node.forced.lock().unwrap().insert("getrawtransaction".into(), (-32603, "internal".into()));
+        r.syncer.step(false, true).await.unwrap();
+        {
+            let state = r.core.mempool.read().unwrap();
+            assert!(!state.txs.contains_key(&id) && !state.skipped.contains(&id));
+        }
+        r.node.forced.lock().unwrap().clear();
+        r.syncer.step(false, true).await.unwrap();
+        assert!(r.core.mempool.read().unwrap().txs.contains_key(&id), "asked again and indexed");
+
+        // "No such transaction" is final for as long as the node lists it.
+        let (id2, raw2) = free_tx(2);
+        r.node.mempool.lock().unwrap().push((id2, raw2));
+        r.node.forced.lock().unwrap().insert("getrawtransaction".into(), (-5, "No such mempool transaction".into()));
+        r.syncer.step(false, true).await.unwrap();
+        assert!(r.core.mempool.read().unwrap().skipped.contains(&id2));
+    }
+
+    #[tokio::test]
+    async fn a_backlog_is_fetched_in_several_batches_per_cycle() {
+        let r = synced(2).await;
+        for n in 0..25 {
+            let (id, raw) = free_tx(n);
+            r.node.mempool.lock().unwrap().push((id, raw));
+        }
+        assert_eq!(r.syncer.step(false, true).await.unwrap(), Step::Idle);
+        assert_eq!(r.core.mempool.read().unwrap().txs.len(), 25, "more than the old 20 per cycle");
+        for n in 25..175 {
+            let (id, raw) = free_tx(n);
+            r.node.mempool.lock().unwrap().push((id, raw));
+        }
+        assert_eq!(r.syncer.step(false, true).await.unwrap(), Step::Worked, "unfetched ones remain");
+        assert_eq!(r.core.mempool.read().unwrap().txs.len(), 125, "ten batches of ten");
+        assert_eq!(r.syncer.step(false, false).await.unwrap(), Step::Idle, "the backlog brought the next round forward");
+        assert_eq!(r.core.mempool.read().unwrap().txs.len(), 175);
+    }
+
+    #[tokio::test]
+    async fn a_broadcast_transaction_is_indexed_at_once() {
+        let r = synced(3).await;
+        let t1 = tx(100, &[(coinbase_of(&r, 1), 0)], &[(30, S1)]);
+        let mut events = r.chain.subscribe();
+        let id = r.chain.broadcast(&hex::encode(raw_tx(&t1))).await.unwrap();
+        assert_eq!(id, to_display_hex(&txid(&t1)));
+        assert_eq!(r.chain.tx_state(&txid(&t1)).unwrap(), Some(TxState::Mempool { has_unconfirmed_inputs: false }));
+        assert_eq!(r.chain.mempool_entries(&sh(S1)).unwrap().len(), 1);
+        assert!(changed_scripts(&mut events).contains(&sh(S1)));
+    }
+
+    #[tokio::test]
+    async fn broadcast_is_never_retried_and_knows_duplicates() {
+        let r = synced(3).await;
+        let t1 = tx(100, &[(coinbase_of(&r, 1), 0)], &[(30, S1)]);
+        let raw = hex::encode(raw_tx(&t1));
+        r.node.methods.lock().unwrap().clear();
+
+        // The connection drops: one attempt, an error, no repeat.
+        r.node.dropped.lock().unwrap().insert("sendrawtransaction".into());
+        let error = r.chain.broadcast(&raw).await.unwrap_err();
+        assert!(error.contains("may or may not"), "{error}");
+        let sends = r.node.methods.lock().unwrap().iter().filter(|m| *m == "sendrawtransaction").count();
+        assert_eq!(sends, 1);
+        r.node.dropped.lock().unwrap().clear();
+
+        // The node already has it: success with the id worked out from the bytes.
+        r.node.forced.lock().unwrap().insert("sendrawtransaction".into(), (-26, "txn-already-in-mempool".into()));
+        assert_eq!(r.chain.broadcast(&raw).await, Ok(to_display_hex(&txid(&t1))));
+        r.node.forced.lock().unwrap().insert("sendrawtransaction".into(), (-26, "txn-already-known".into()));
+        assert_eq!(r.chain.broadcast(&raw).await, Ok(to_display_hex(&txid(&t1))));
+        // Other rejections, and unparseable bytes, stay errors.
+        r.node.forced.lock().unwrap().insert("sendrawtransaction".into(), (-26, "bad-txns-inputs-missingorspent".into()));
+        assert_eq!(r.chain.broadcast(&raw).await.unwrap_err(), "bad-txns-inputs-missingorspent");
+        r.node.forced.lock().unwrap().insert("sendrawtransaction".into(), (-26, "txn-already-in-mempool".into()));
+        assert!(r.chain.broadcast("00ff").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn only_a_missing_block_is_no_such_transaction() {
+        let r = synced(4).await;
+        let id = coinbase_of(&r, 3);
+        r.node.forced.lock().unwrap().insert("getblock".into(), (-32603, "internal".into()));
+        let error = r.chain.raw_transaction(&id).await.unwrap_err();
+        assert_eq!(error.to_string(), "node error");
+        r.node.forced.lock().unwrap().insert("getblock".into(), (-5, "Block not found".into()));
+        assert_eq!(r.chain.raw_transaction(&id).await.unwrap(), None);
+        r.node.forced.lock().unwrap().clear();
+        assert!(r.chain.raw_transaction(&id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn wallet_block_fetches_queue_and_share_one_fetch() {
+        let r = synced(4).await;
+        r.node.methods.lock().unwrap().clear();
+        r.node.slow.store(true, Ordering::Relaxed);
+        let (a, b) = tokio::join!(r.chain.block_txids(3), r.chain.block_txids(3));
+        assert_eq!(a.unwrap().unwrap().len(), 1);
+        assert_eq!(b.unwrap().unwrap().len(), 1);
+        let fetches = r.node.methods.lock().unwrap().iter().filter(|m| *m == "getblock").count();
+        assert_eq!(fetches, 1, "the second caller waited its turn and found the block cached");
+    }
+
+    fn status_for(r: &Rig) -> Value {
+        let config = crate::config::Config::parse(
+            "network=\"testnet4\"\ndata_dir=\"/d\"\nstatus_file=\"/s\"\n[node]\nrpc_url=\"http://h:1\"\nrpc_user=\"u\"\nrpc_password=\"p\"\n",
+        )
+        .unwrap();
+        crate::status::status_json(&r.core.shared.snapshot(), &config, 1)
+    }
+
+    #[tokio::test]
+    async fn not_ready_while_the_node_is_in_initial_block_download() {
+        let r = rig(base(5));
+        *r.node.ibd.lock().unwrap() = Some(true);
+        r.syncer.step(true, false).await.unwrap();
+        assert_eq!(r.chain.tip().unwrap().unwrap().0, 4, "the index caught up with the node");
+        assert!(!r.chain.is_ready());
+        let status = status_for(&r);
+        assert_eq!(status["state"], "syncing");
+        assert_eq!(status["index"]["state"], "waiting_for_node");
+        assert_eq!(status["node"]["syncing"], true);
+        assert_eq!(r.syncer.step(false, false).await.unwrap(), Step::Idle);
+        assert!(!r.chain.is_ready());
+
+        *r.node.ibd.lock().unwrap() = Some(false);
+        r.syncer.step(false, false).await.unwrap();
+        assert!(r.chain.is_ready());
+        let status = status_for(&r);
+        assert_eq!((status["state"].clone(), status["node"]["syncing"].clone()), (json!("ready"), json!(false)));
+        assert_eq!(status["index"]["state"], "following");
+    }
+
+    #[tokio::test]
+    async fn the_node_flag_missing_or_the_switch_set_does_not_hold_readiness_back() {
+        // No getblockchaininfo answer: ready as before.
+        let r = rig(base(3));
+        r.syncer.step(true, false).await.unwrap();
+        assert!(r.chain.is_ready());
+        // The node says it is syncing, and the switch is on: ready, the flag is still reported.
+        let r = rig(base(3));
+        *r.node.ibd.lock().unwrap() = Some(true);
+        let tuning = SyncTuning { serve_during_node_sync: true, ..SyncTuning::default() };
+        let syncer = Syncer::new(r.core.clone(), Arc::new(AtomicBool::new(false)), tuning);
+        syncer.step(true, false).await.unwrap();
+        assert!(r.chain.is_ready());
+        assert_eq!(status_for(&r)["node"]["syncing"], true);
+    }
+
+    #[tokio::test]
+    async fn a_fatal_sync_error_clears_readiness_but_an_unreachable_node_does_not() {
+        let r = synced(6).await;
+        assert!(r.chain.is_ready());
+        // The node stops answering: still ready, state says unreachable.
+        r.node.dropped.lock().unwrap().insert("getbestblockhash".into());
+        let e = r.syncer.step(false, false).await.unwrap_err();
+        r.syncer.report(&e);
+        assert!(e.downcast_ref::<FatalSync>().is_none());
+        assert!(r.chain.is_ready());
+        assert_eq!(r.core.shared.snapshot().state(), "node_unreachable");
+        r.node.dropped.lock().unwrap().clear();
+
+        // The node now follows a chain that shares nothing with the index.
+        *r.node.chain.lock().unwrap() = extend([0; 32], 0, 6, 5);
+        let e = r.syncer.step(false, false).await.unwrap_err();
+        assert!(e.downcast_ref::<FatalSync>().is_some(), "{e:#}");
+        r.syncer.report(&e);
+        assert!(!r.chain.is_ready());
+        assert_eq!(r.core.shared.snapshot().state(), "error");
     }
 
     #[test]

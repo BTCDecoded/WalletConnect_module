@@ -44,6 +44,11 @@ impl fmt::Display for TransportError {
 #[async_trait]
 pub trait Transport: Send + Sync {
     async fn post(&self, body: &[u8]) -> Result<HttpReply, TransportError>;
+    /// Like `post`, but the body is never sent twice by the transport itself (no silent resend
+    /// on a reused connection). For calls that must not be repeated.
+    async fn post_once(&self, body: &[u8]) -> Result<HttpReply, TransportError> {
+        self.post(body).await
+    }
     /// Called after a 401. Returns true when the credentials changed (cookie re-read).
     async fn refresh_auth(&self) -> bool {
         false
@@ -224,6 +229,44 @@ impl RpcClient {
             tracing::debug!("rpc retry {attempt}: {failure}");
             tokio::time::sleep(backoff(self.tuning.base_backoff, self.tuning.max_backoff, attempt))
                 .await;
+        }
+    }
+
+    /// Send one body exactly once: no retry on a reset, a timeout or an overloaded node (the
+    /// request may already have been processed). Only a rejected login is tried again, with a
+    /// re-read cookie, because the node did not look at the request then.
+    async fn exchange_once(&self, body: &[u8], cost: f64) -> Result<HttpReply, RpcError> {
+        let mut refreshed = false;
+        loop {
+            self.pace(cost).await;
+            self.stats.requests.fetch_add(1, Ordering::Relaxed);
+            match self.transport.post_once(body).await {
+                Ok(reply) if reply.status == 401 => {
+                    if !refreshed && self.transport.refresh_auth().await {
+                        refreshed = true;
+                        continue;
+                    }
+                    return Err(RpcError::Auth);
+                }
+                Ok(reply) if matches!(reply.status, 429 | 502 | 503 | 504) => {
+                    self.stats.rate_limited.fetch_add(1, Ordering::Relaxed);
+                    return Err(RpcError::Unreachable(format!("HTTP {}", reply.status)));
+                }
+                Ok(reply) => return Ok(reply),
+                Err(e) => return Err(RpcError::Unreachable(e.to_string())),
+            }
+        }
+    }
+
+    /// One call that is never retried automatically (`sendrawtransaction`).
+    pub async fn call_once(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let id = self.id();
+        let body = serde_json::to_vec(&json!({"jsonrpc":"1.0","id":id,"method":method,"params":params}))
+            .map_err(|e| RpcError::Malformed(e.to_string()))?;
+        let reply = self.exchange_once(&body, 1.0).await?;
+        match parse_single(&reply.body)? {
+            Ok(value) => Ok(value),
+            Err(e) => Err(RpcError::Node(e)),
         }
     }
 
@@ -524,9 +567,9 @@ async fn exchange_http(
     Ok((HttpReply { status, body }, keep))
 }
 
-#[async_trait]
-impl Transport for HttpTransport {
-    async fn post(&self, body: &[u8]) -> Result<HttpReply, TransportError> {
+impl HttpTransport {
+    /// `resend`: after a failure on a reused connection, send the request once more on a new one.
+    async fn post_inner(&self, body: &[u8], resend: bool) -> Result<HttpReply, TransportError> {
         let request = self.request_bytes(body);
         let mut guard = self.conn.lock().await;
         for attempt in 0..2 {
@@ -545,7 +588,7 @@ impl Transport for HttpTransport {
                 Ok(Err(e)) => {
                     *guard = None;
                     // An idle connection the node closed: reconnect once without a backoff.
-                    if reused && attempt == 0 {
+                    if resend && reused && attempt == 0 {
                         continue;
                     }
                     return Err(e);
@@ -557,6 +600,17 @@ impl Transport for HttpTransport {
             }
         }
         Err(TransportError::Io("connection kept failing".into()))
+    }
+}
+
+#[async_trait]
+impl Transport for HttpTransport {
+    async fn post(&self, body: &[u8]) -> Result<HttpReply, TransportError> {
+        self.post_inner(body, true).await
+    }
+
+    async fn post_once(&self, body: &[u8]) -> Result<HttpReply, TransportError> {
+        self.post_inner(body, false).await
     }
 
     async fn refresh_auth(&self) -> bool {
@@ -591,6 +645,9 @@ struct SharedTransport(std::sync::Arc<HttpTransport>);
 impl Transport for SharedTransport {
     async fn post(&self, body: &[u8]) -> Result<HttpReply, TransportError> {
         self.0.post(body).await
+    }
+    async fn post_once(&self, body: &[u8]) -> Result<HttpReply, TransportError> {
+        self.0.post_once(body).await
     }
     async fn refresh_auth(&self) -> bool {
         self.0.refresh_auth().await
@@ -721,6 +778,26 @@ mod tests {
             client.call("x", json!([])).await,
             Err(RpcError::Unreachable(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn call_once_never_retries() {
+        for failure in [
+            Err(TransportError::Timeout),
+            Err(TransportError::Io("reset".into())),
+            Ok(HttpReply { status: 503, body: vec![] }),
+        ] {
+            let fake = std::sync::Arc::new(Fake::new(vec![failure, ok(r#"{"result":1,"id":1}"#)]));
+            let client = RpcClient::new(Box::new(fake.clone()), quick());
+            let error = client.call_once("sendrawtransaction", json!(["00"])).await.unwrap_err();
+            assert!(matches!(error, RpcError::Unreachable(_)), "{error}");
+            assert_eq!(fake.sent.lock().unwrap().len(), 1, "sent exactly once");
+            assert_eq!(client.stats.retries.load(Ordering::Relaxed), 0);
+        }
+        // A node error object still comes back as one.
+        let fake = std::sync::Arc::new(Fake::new(vec![ok(r#"{"error":{"code":-26,"message":"no"},"id":1}"#)]));
+        let client = RpcClient::new(Box::new(fake), quick());
+        assert!(matches!(client.call_once("x", json!([])).await, Err(RpcError::Node(_))));
     }
 
     #[tokio::test]

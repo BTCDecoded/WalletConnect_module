@@ -35,6 +35,8 @@ pub struct ClientInfo {
 pub struct Progress {
     pub phase: Phase,
     pub node_reachable: bool,
+    /// The node reports initial block download (last check, made when the index caught up).
+    pub node_syncing: bool,
     pub node_height: u64,
     pub indexed_height: Option<u64>,
     pub target_height: u64,
@@ -53,6 +55,7 @@ impl Progress {
         Self {
             phase: Phase::Starting,
             node_reachable: false,
+            node_syncing: false,
             node_height: 0,
             indexed_height: None,
             target_height: 0,
@@ -93,6 +96,8 @@ impl Progress {
 pub struct Shared {
     inner: Mutex<Progress>,
     pub started: Instant,
+    /// Follows `ready_latched`; the Electrum listener opens and closes with it.
+    ready: tokio::sync::watch::Sender<bool>,
     /// Fired when the top-level state changes (the status writer writes at once).
     pub changed: tokio::sync::Notify,
 }
@@ -108,6 +113,7 @@ impl Shared {
         Self {
             inner: Mutex::new(Progress::new()),
             started: Instant::now(),
+            ready: tokio::sync::watch::channel(false).0,
             changed: tokio::sync::Notify::new(),
         }
     }
@@ -115,11 +121,20 @@ impl Shared {
     pub fn update<R>(&self, f: impl FnOnce(&mut Progress) -> R) -> R {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let before = guard.state();
+        let was_ready = guard.ready_latched;
         let result = f(&mut guard);
+        if guard.ready_latched != was_ready {
+            self.ready.send_replace(guard.ready_latched);
+        }
         if guard.state() != before {
             self.changed.notify_one();
         }
         result
+    }
+
+    /// A receiver that follows `ready_latched`.
+    pub fn ready_watch(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.ready.subscribe()
     }
 
     pub fn snapshot(&self) -> Progress {
@@ -161,6 +176,8 @@ pub fn status_json(progress: &Progress, config: &Config, now: u64) -> Value {
     };
     let index_state = match progress.phase {
         Phase::WaitingForNode | Phase::Starting | Phase::Error => "waiting_for_node",
+        // Caught up with what the node has, but the node itself is still syncing.
+        _ if behind <= 3 && progress.node_syncing && !progress.ready_latched => "waiting_for_node",
         _ if behind > 3 => "backfill",
         _ => "following",
     };
@@ -177,7 +194,11 @@ pub fn status_json(progress: &Progress, config: &Config, now: u64) -> Value {
         "updated": now,
         "state": progress.state(),
         "error": progress.error,
-        "node": {"reachable": progress.node_reachable, "height": progress.node_height},
+        "node": {
+            "reachable": progress.node_reachable,
+            "height": progress.node_height,
+            "syncing": progress.node_syncing,
+        },
         "index": {
             "indexed_height": progress.indexed_height.unwrap_or(0),
             "target_height": progress.target_height,
@@ -239,6 +260,7 @@ mod tests {
         assert_eq!(v["electrum"]["listening"], false);
         assert_eq!(v["electrum"]["clients"], json!([]));
         assert_eq!(v["electrum"]["scope"], "lan");
+        assert_eq!(v["node"]["syncing"], false);
         for key in ["pid", "updated", "index_engine", "version", "node"] {
             assert!(v.get(key).is_some(), "{key}");
         }

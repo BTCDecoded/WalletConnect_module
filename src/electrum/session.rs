@@ -4,16 +4,19 @@ use super::protocol::{
     Incoming, Item, Request, RpcError, error_response, invalid_request, notification, ok_response,
     parse_line,
 };
-use super::{Hub, IDLE_TIMEOUT, MAX_LINE, History, blocking, header_json, methods};
+use super::{
+    CP_CHANGES_PER_MINUTE, Hub, IDLE_TIMEOUT, MAX_BATCH_ITEMS, MAX_LINE, History, blocking,
+    header_json, methods,
+};
 use crate::chain::ChainEvent;
 use blvm_protocol::Hash;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, watch};
 
@@ -21,6 +24,10 @@ const QUEUE_MESSAGES: usize = 512;
 const QUEUE_BYTES: usize = 32 * 1024 * 1024;
 const RATE_PER_S: f64 = 200.0;
 const RATE_BURST: f64 = 1000.0;
+/// One write to the client may take this long; a client that stops reading is dropped.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// A batch answer stops growing here (half the outbox, so the whole line still fits it).
+const BATCH_ANSWER_LIMIT: usize = QUEUE_BYTES / 2;
 
 /// A subscribed script hash: the text the client used and the status last sent.
 pub struct Sub {
@@ -35,6 +42,10 @@ pub struct Session {
     pub headers_sub: bool,
     /// Close the connection after the current answer is sent.
     pub close: bool,
+    /// The `cp_height` last used and when it was changed recently (checkpoint proofs rebuild a
+    /// tree over all headers, so changing it is limited).
+    cp_last: Option<u64>,
+    cp_changes: VecDeque<Instant>,
 }
 
 /// Bounded queue to the writer task. A client that does not read fills it and is dropped.
@@ -119,7 +130,32 @@ async fn read_line<R: AsyncBufRead + Unpin>(
 
 impl Session {
     pub fn new(id: u64, hub: Arc<Hub>) -> Session {
-        Session { id, hub, subs: HashMap::new(), headers_sub: false, close: false }
+        Session {
+            id,
+            hub,
+            subs: HashMap::new(),
+            headers_sub: false,
+            close: false,
+            cp_last: None,
+            cp_changes: VecDeque::new(),
+        }
+    }
+
+    /// Count a use of `cp_height` (0 = none). Naming a different one than last time more than
+    /// [`CP_CHANGES_PER_MINUTE`] times a minute is refused.
+    pub fn check_cp(&mut self, cp: u64, now: Instant) -> Result<(), RpcError> {
+        if cp == 0 || self.cp_last == Some(cp) {
+            return Ok(());
+        }
+        while self.cp_changes.front().is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60)) {
+            self.cp_changes.pop_front();
+        }
+        if self.cp_changes.len() >= CP_CHANGES_PER_MINUTE {
+            return Err(RpcError::bad_request("cp_height changes too often; use one checkpoint"));
+        }
+        self.cp_changes.push_back(now);
+        self.cp_last = Some(cp);
+        Ok(())
     }
 
     async fn run_item(&mut self, item: Item, bucket: &mut Bucket) -> Option<Value> {
@@ -145,16 +181,38 @@ impl Session {
         match parse_line(line) {
             Incoming::Reject(answer) => Some(answer.to_string()),
             Incoming::Single(item) => self.run_item(item, bucket).await.map(|v| v.to_string()),
-            Incoming::Batch(items) => {
-                let mut answers = Vec::with_capacity(items.len());
-                for item in items {
-                    if let Some(answer) = self.run_item(item, bucket).await {
-                        answers.push(answer);
-                    }
+            Incoming::Batch(items) if items.len() > MAX_BATCH_ITEMS => {
+                let error = RpcError::bad_request(format!("batch too long; at most {MAX_BATCH_ITEMS} requests"));
+                Some(error_response(&Value::Null, &error).to_string())
+            }
+            Incoming::Batch(items) => self.run_batch(items, bucket, BATCH_ANSWER_LIMIT).await,
+        }
+    }
+
+    /// Run a batch. Once the answers so far are larger than `limit` bytes, the remaining
+    /// requests get an error instead of being run.
+    async fn run_batch(&mut self, items: Vec<Item>, bucket: &mut Bucket, limit: usize) -> Option<String> {
+        let mut parts: Vec<String> = Vec::with_capacity(items.len());
+        let mut bytes = 2usize;
+        for item in items {
+            if bytes > limit {
+                let id = match &item {
+                    Item::Call(Request { id, .. }) => id.clone(),
+                    Item::Bad(id) => Some(id.clone()),
+                };
+                if let Some(id) = id {
+                    let error = RpcError::bad_request("the answer to this batch is too large; send fewer requests");
+                    parts.push(error_response(&id, &error).to_string());
                 }
-                (!answers.is_empty()).then(|| Value::Array(answers).to_string())
+                continue;
+            }
+            if let Some(answer) = self.run_item(item, bucket).await {
+                let text = answer.to_string();
+                bytes += text.len() + 1;
+                parts.push(text);
             }
         }
+        (!parts.is_empty()).then(|| format!("[{}]", parts.join(",")))
     }
 
     /// Recompute the status of `hashes` and notify the changed ones. `false` if the client
@@ -164,10 +222,11 @@ impl Session {
             return true;
         }
         let chain = self.hub.chain.clone();
+        let max = self.hub.max_history;
         let computed = blocking(move || {
             Ok(hashes
                 .into_iter()
-                .filter_map(|h| History::read(&chain, &h).ok().map(|history| (h, history.status())))
+                .filter_map(|h| History::read(&chain, &h, max).ok().map(|history| (h, history.status())))
                 .collect::<Vec<_>>())
         })
         .await
@@ -222,25 +281,34 @@ impl Session {
     }
 }
 
+/// Send queued lines to the client. A write that takes longer than `timeout` ends the loop (the
+/// queue closes, the session ends).
+async fn write_loop<W: AsyncWrite + Unpin>(
+    mut rx: mpsc::Receiver<String>,
+    queued: Arc<AtomicUsize>,
+    mut out: W,
+    timeout: Duration,
+) {
+    while let Some(line) = rx.recv().await {
+        queued.fetch_sub(line.len(), Ordering::Relaxed);
+        let mut bytes = line.into_bytes();
+        bytes.push(b'\n');
+        if !matches!(tokio::time::timeout(timeout, out.write_all(&bytes)).await, Ok(Ok(()))) {
+            break;
+        }
+    }
+    let _ = tokio::time::timeout(timeout, out.shutdown()).await;
+}
+
 /// Serve one connection until it ends. The client is already registered under `id`.
 pub async fn run(stream: TcpStream, hub: Arc<Hub>, id: u64, mut stop: watch::Receiver<bool>) {
     let _ = stream.set_nodelay(true);
-    let (read_half, mut write_half) = stream.into_split();
+    let (read_half, write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
-    let (tx, mut rx) = mpsc::channel::<String>(QUEUE_MESSAGES);
+    let (tx, rx) = mpsc::channel::<String>(QUEUE_MESSAGES);
     let queued = Arc::new(AtomicUsize::new(0));
     let outbox = Outbox { tx, queued: queued.clone() };
-    let writer = tokio::spawn(async move {
-        while let Some(line) = rx.recv().await {
-            queued.fetch_sub(line.len(), Ordering::Relaxed);
-            let mut bytes = line.into_bytes();
-            bytes.push(b'\n');
-            if write_half.write_all(&bytes).await.is_err() {
-                break;
-            }
-        }
-        let _ = write_half.shutdown().await;
-    });
+    let mut writer = tokio::spawn(write_loop(rx, queued, write_half, WRITE_TIMEOUT));
 
     let mut session = Session::new(id, hub.clone());
     let mut events = hub.chain.subscribe();
@@ -297,7 +365,10 @@ pub async fn run(stream: TcpStream, hub: Arc<Hub>, id: u64, mut stop: watch::Rec
     hub.remove_client(id);
     drop(outbox);
     // Let queued answers (such as a version error) leave before the socket closes.
-    let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer).await.is_err() {
+        // The client does not read: do not keep the task (and the socket) alive.
+        writer.abort();
+    }
     tracing::info!("client disconnected: {name}");
 }
 
@@ -309,6 +380,136 @@ mod tests {
     fn bucket_allows_a_burst_then_refuses() {
         let mut bucket = Bucket::new(0.0, 3.0);
         assert!([bucket.take(), bucket.take(), bucket.take(), bucket.take()] == [true, true, true, false]);
+    }
+
+    struct Rig {
+        node: std::sync::Arc<crate::testutil::FakeNode>,
+        session: Session,
+        _dir: tempfile::TempDir,
+    }
+
+    /// A session over a fake node whose chain was synced; `max_history` as given.
+    async fn rig(blocks: usize, max_history: usize) -> Rig {
+        use crate::chain::Chain;
+        use crate::status::Shared;
+        use crate::sync::{SyncTuning, Syncer};
+        use crate::testutil::*;
+        let node = FakeNode::new(extend([0; 32], 0, blocks as u64, 0));
+        let (core, dir) = new_core(&node);
+        let syncer = Syncer::new(core.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)), SyncTuning::default());
+        syncer.step(true, false).await.unwrap();
+        let shared: Arc<Shared> = core.shared.clone();
+        let hub = Hub::with_max_history(Chain::new(core), shared, 4, max_history);
+        Rig { node, session: Session::new(1, hub), _dir: dir }
+    }
+
+    async fn ask(s: &mut Session, method: &str, params: Value) -> Value {
+        let line = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let mut bucket = Bucket::new(1e6, 1e6);
+        let answer = s.handle_line(line.to_string().as_bytes(), &mut bucket).await.unwrap();
+        serde_json::from_str(&answer).unwrap()
+    }
+
+    #[tokio::test]
+    async fn big_histories_are_refused_everywhere() {
+        use crate::testutil::*;
+        // S0 has five confirmed transactions (the genesis block has no body).
+        for (cap, why) in [(4, "exact count"), (1, "row count")] {
+            let mut r = rig(6, cap).await;
+            let s0 = hex::encode(sh(S0));
+            let mut methods = vec![
+                "blockchain.scripthash.get_history",
+                "blockchain.scripthash.get_mempool",
+                "blockchain.scripthash.listunspent",
+                "blockchain.scripthash.subscribe",
+            ];
+            if cap == 1 {
+                // The balance is a single number: only the row count guards it.
+                methods.push("blockchain.scripthash.get_balance");
+            }
+            for method in methods {
+                let answer = ask(&mut r.session, method, serde_json::json!([s0])).await;
+                assert_eq!(answer["error"]["message"], "history too large", "{method} ({why})");
+            }
+            let quiet = ask(&mut r.session, "blockchain.scripthash.get_history", serde_json::json!([hex::encode(sh(S2))])).await;
+            assert_eq!(quiet["result"], serde_json::json!([]));
+        }
+        // Under the cap everything works.
+        let mut r = rig(6, 5).await;
+        let ok = ask(&mut r.session, "blockchain.scripthash.get_history", serde_json::json!([hex::encode(sh(S0))])).await;
+        assert_eq!(ok["result"].as_array().unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn batches_are_capped_in_length_and_in_answer_size() {
+        let mut r = rig(2, 100).await;
+        let mut bucket = Bucket::new(1e6, 1e6);
+        let batch = |n: usize| {
+            let items: Vec<Value> = (0..n).map(|i| serde_json::json!({"id": i, "method": "server.ping"})).collect();
+            Value::Array(items).to_string()
+        };
+        let long = r.session.handle_line(batch(MAX_BATCH_ITEMS + 1).as_bytes(), &mut bucket).await.unwrap();
+        let long: Value = serde_json::from_str(&long).unwrap();
+        assert!(long.is_object(), "one error, not a list");
+        assert!(long["error"]["message"].as_str().unwrap().contains("batch too long"));
+        let fine = r.session.handle_line(batch(MAX_BATCH_ITEMS).as_bytes(), &mut bucket).await.unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&fine).unwrap().as_array().unwrap().len(), MAX_BATCH_ITEMS);
+
+        // Answers of about 90 bytes each and a limit of 100: two fit, the rest get an error.
+        let items: Vec<Item> = (1..=5)
+            .map(|i| Item::Call(Request { id: Some(serde_json::json!(i)), method: "server.banner".into(), params: Value::Null }))
+            .collect();
+        let answer = r.session.run_batch(items, &mut bucket, 100).await.unwrap();
+        let answers: Vec<Value> = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answers.len(), 5);
+        assert_eq!(answers.iter().filter(|a| a.get("result").is_some()).count(), 2);
+        for (i, a) in answers.iter().enumerate().skip(2) {
+            assert_eq!(a["id"], i + 1);
+            assert!(a["error"]["message"].as_str().unwrap().contains("too large"));
+        }
+        let _ = &r.node;
+    }
+
+    #[tokio::test]
+    async fn checkpoint_changes_are_limited_per_minute() {
+        let mut r = rig(2, 100).await;
+        let t0 = Instant::now();
+        // The same checkpoint again and again costs nothing.
+        for _ in 0..50 {
+            r.session.check_cp(7, t0).unwrap();
+        }
+        for cp in 8..8 + (CP_CHANGES_PER_MINUTE as u64 - 1) {
+            r.session.check_cp(cp, t0).unwrap();
+        }
+        assert!(r.session.check_cp(99, t0).is_err());
+        assert!(r.session.check_cp(0, t0).is_ok(), "no checkpoint at all is always fine");
+        assert!(r.session.check_cp(99, t0 + Duration::from_secs(61)).is_ok(), "a minute later");
+    }
+
+    #[tokio::test]
+    async fn header_trees_are_cached_a_few_at_a_time() {
+        let r = rig(8, 100).await;
+        let hub = r.session.hub.clone();
+        for cp in [2, 3, 4] {
+            hub.header_tree(cp).unwrap();
+        }
+        assert_eq!(hub.cached_trees(), vec![4, 3, 2]);
+        let again = hub.header_tree(3).unwrap();
+        assert!(Arc::ptr_eq(&again, &hub.header_tree(3).unwrap()), "served from the cache");
+        hub.header_tree(5).unwrap();
+        assert_eq!(hub.cached_trees(), vec![5, 4, 3], "the oldest tree is dropped");
+        assert!(hub.header_tree(50).is_err(), "above the tip");
+    }
+
+    #[tokio::test]
+    async fn writer_gives_up_on_a_client_that_does_not_read() {
+        let (_client, server) = tokio::io::duplex(64);
+        let (tx, rx) = mpsc::channel(4);
+        tx.send("x".repeat(4000)).await.unwrap();
+        let queued = Arc::new(AtomicUsize::new(4000));
+        let task = tokio::spawn(write_loop(rx, queued, server, Duration::from_millis(100)));
+        tokio::time::timeout(Duration::from_secs(5), task).await.expect("the writer ends").unwrap();
+        assert!(tx.is_closed(), "the queue closes with the writer, so the session ends");
     }
 
     #[tokio::test]
