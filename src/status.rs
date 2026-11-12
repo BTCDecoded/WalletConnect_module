@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const INDEX_ENGINE: &str = "compact-index 1";
+pub const INDEX_ENGINE: &str = "compact-index 2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {

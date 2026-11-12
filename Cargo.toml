@@ -19,7 +19,7 @@ path = "src/lib.rs"
 [dependencies]
 blvm-protocol = { version = ">=0.1, <1" }
 
-sled = "0.34"
+rocksdb = { version = "0.25", default-features = false, features = ["lz4", "zstd", "bindgen-runtime"] }
 tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "sync", "net", "io-util", "time", "signal", "fs"] }
 async-trait = "0.1"
 serde = { version = "1.0", features = ["derive"] }

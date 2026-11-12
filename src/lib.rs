@@ -156,10 +156,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         {
-            // What the previous engine left behind.
-            let db = sled::open(data.join("index")).unwrap();
-            db.open_tree("script_history").unwrap().insert(b"row", b"x").unwrap();
-            db.flush().unwrap();
+            // What the sled engine left behind.
+            std::fs::create_dir_all(data.join("index")).unwrap();
+            std::fs::write(data.join("index/conf"), b"segment_size: 524288").unwrap();
+            std::fs::write(data.join("index/db"), [7u8; 64]).unwrap();
         }
         let config = Config::parse(&format!(
             "network=\"testnet4\"\ndata_dir=\"{}\"\nstatus_file=\"{}\"\n[node]\nrpc_url=\"http://127.0.0.1:1\"\nrpc_user=\"u\"\nrpc_password=\"p\"\n",
@@ -172,10 +172,12 @@ mod tests {
         let status: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.path().join("status.json")).unwrap()).unwrap();
         assert_eq!(status["state"], "error");
-        assert_eq!(status["index_engine"], "compact-index 1");
+        assert_eq!(status["index_engine"], "compact-index 2");
         assert!(status["error"].as_str().unwrap().contains("rebuild the index"));
         // Nothing was deleted.
-        let db = sled::open(data.join("index")).unwrap();
-        assert_eq!(db.open_tree("script_history").unwrap().len(), 1);
+        let mut names: Vec<_> =
+            std::fs::read_dir(data.join("index")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        assert_eq!(names, ["conf", "db"]);
     }
 }
