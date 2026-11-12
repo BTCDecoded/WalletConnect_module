@@ -267,19 +267,20 @@ impl Syncer {
         Ok(self.core.mempool.read().unwrap_or_else(|p| p.into_inner()).backlog)
     }
 
-    /// May the index be declared ready? Not while the node itself reports initial block
-    /// download (its own chain is incomplete then), unless `serve_during_node_sync` is set. An
-    /// answer without the field, or a failed call, does not hold readiness back. Asked only
-    /// until the first time the index is ready.
+    /// May the index be declared ready? Not while the node itself is still syncing (its own
+    /// chain is incomplete then), unless `serve_during_node_sync` is set. The node counts as
+    /// syncing when `getblockchaininfo` reports `initialblockdownload: true`, or when it gives both
+    /// `blocks` and `headers` and `headers` is more than `NODE_HEADERS_LEAD` above `blocks` (the
+    /// official node can report false while far behind). Missing fields, or a failed call, do not
+    /// hold readiness back. Asked only until the first time the index is ready.
     async fn may_become_ready(&self) -> bool {
         if self.core.shared.snapshot().ready_latched {
             return true;
         }
         let syncing = match self.core.rpc.call("getblockchaininfo", json!([])).await {
-            Ok(info) => info.get("initialblockdownload").and_then(Value::as_bool),
-            Err(_) => None,
+            Ok(info) => node_is_syncing(&info),
+            Err(_) => false,
         };
-        let syncing = syncing == Some(true);
         self.core.shared.update(|p| p.node_syncing = syncing);
         !syncing || self.tuning.serve_during_node_sync
     }
@@ -586,6 +587,20 @@ async fn fetch_loop(
         a = b + 1;
     }
     Ok(())
+}
+
+/// How far `headers` may lead `blocks` in `getblockchaininfo` before the node counts as syncing.
+const NODE_HEADERS_LEAD: u64 = 6;
+
+/// Is the node still syncing, by its `getblockchaininfo` answer?
+fn node_is_syncing(info: &Value) -> bool {
+    if info.get("initialblockdownload").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    match (info.get("blocks").and_then(Value::as_u64), info.get("headers").and_then(Value::as_u64)) {
+        (Some(blocks), Some(headers)) => headers > blocks.saturating_add(NODE_HEADERS_LEAD),
+        _ => false,
+    }
 }
 
 /// Index one window on a blocking thread.
@@ -1130,6 +1145,62 @@ mod tests {
         syncer.step(true, false).await.unwrap();
         assert!(r.chain.is_ready());
         assert_eq!(status_for(&r)["node"]["syncing"], true);
+    }
+
+    #[tokio::test]
+    async fn not_ready_while_headers_are_far_above_blocks_even_if_the_node_says_false() {
+        let r = rig(base(5));
+        *r.node.ibd.lock().unwrap() = Some(false);
+        *r.node.info_blocks.lock().unwrap() = Some(124_378);
+        *r.node.info_headers.lock().unwrap() = Some(160_709);
+        r.syncer.step(true, false).await.unwrap();
+        assert_eq!(r.chain.tip().unwrap().unwrap().0, 4);
+        assert!(!r.chain.is_ready());
+        let status = status_for(&r);
+        assert_eq!(status["index"]["state"], "waiting_for_node");
+        assert_eq!(status["node"]["syncing"], true);
+
+        // Exactly 6 above is within the margin: ready.
+        *r.node.info_blocks.lock().unwrap() = Some(160_703);
+        r.syncer.step(false, false).await.unwrap();
+        assert!(r.chain.is_ready());
+        assert_eq!(status_for(&r)["node"]["syncing"], false);
+    }
+
+    #[tokio::test]
+    async fn headers_within_six_of_blocks_is_ready() {
+        let r = rig(base(3));
+        *r.node.ibd.lock().unwrap() = Some(false);
+        *r.node.info_blocks.lock().unwrap() = Some(1000);
+        *r.node.info_headers.lock().unwrap() = Some(1003);
+        r.syncer.step(true, false).await.unwrap();
+        assert!(r.chain.is_ready());
+        assert_eq!(status_for(&r)["node"]["syncing"], false);
+    }
+
+    #[tokio::test]
+    async fn headers_far_above_blocks_with_the_switch_set_or_headers_missing() {
+        // The switch skips the gate; the flag is still reported.
+        let r = rig(base(3));
+        *r.node.ibd.lock().unwrap() = Some(false);
+        *r.node.info_blocks.lock().unwrap() = Some(10);
+        *r.node.info_headers.lock().unwrap() = Some(500);
+        let tuning = SyncTuning { serve_during_node_sync: true, ..SyncTuning::default() };
+        let syncer = Syncer::new(r.core.clone(), Arc::new(AtomicBool::new(false)), tuning);
+        syncer.step(true, false).await.unwrap();
+        assert!(r.chain.is_ready());
+        assert_eq!(status_for(&r)["node"]["syncing"], true);
+        // `blocks` without `headers` (and the reverse) behaves as before: ready.
+        let r = rig(base(3));
+        *r.node.ibd.lock().unwrap() = Some(false);
+        *r.node.info_blocks.lock().unwrap() = Some(10);
+        r.syncer.step(true, false).await.unwrap();
+        assert!(r.chain.is_ready());
+        let r = rig(base(3));
+        *r.node.ibd.lock().unwrap() = Some(false);
+        *r.node.info_headers.lock().unwrap() = Some(500);
+        r.syncer.step(true, false).await.unwrap();
+        assert!(r.chain.is_ready());
     }
 
     #[tokio::test]

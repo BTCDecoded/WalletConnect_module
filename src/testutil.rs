@@ -105,6 +105,9 @@ pub struct FakeNode {
     pub dropped: Mutex<HashSet<String>>,
     /// `getblockchaininfo` answers with this `initialblockdownload` value (unknown method if unset).
     pub ibd: Mutex<Option<bool>>,
+    /// `getblockchaininfo` also answers `blocks` and `headers` with these values (each left out if unset).
+    pub info_blocks: Mutex<Option<u64>>,
+    pub info_headers: Mutex<Option<u64>>,
     /// Yield to the scheduler before answering, so concurrent callers interleave.
     pub slow: AtomicBool,
     /// Called (once per call, before the answer) when a `getblock` arrives: lets a test make a
@@ -165,7 +168,16 @@ impl FakeNode {
         }
         if method == "getblockchaininfo" {
             return match *self.ibd.lock().unwrap() {
-                Some(ibd) => ok(json!({"initialblockdownload": ibd})),
+                Some(ibd) => {
+                    let mut info = json!({"initialblockdownload": ibd});
+                    if let Some(b) = *self.info_blocks.lock().unwrap() {
+                        info["blocks"] = json!(b);
+                    }
+                    if let Some(h) = *self.info_headers.lock().unwrap() {
+                        info["headers"] = json!(h);
+                    }
+                    ok(info)
+                }
                 None => err(-32601, "Method not found"),
             };
         }

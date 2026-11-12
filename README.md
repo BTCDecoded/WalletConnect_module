@@ -25,7 +25,7 @@ Logs and the status file hold no addresses, script hashes, transaction ids or cr
     listen = "0.0.0.0:50001"
     scope = "lan"                              # device | lan | anywhere
     max_clients = 32
-    # serve_during_node_sync = false           # true: serve wallets while the node is still in initial block download (testing)
+    # serve_during_node_sync = false           # true: serve wallets while the node is still syncing (testing)
     [index]
     # cache_mb = 128                           # database block cache in MiB, 8 to 4096
     # block_cache_mb = 64                      # raw blocks kept in memory for wallet questions, 4 to 4096
@@ -63,8 +63,11 @@ process exits. Nothing is deleted: stop, delete `data_dir/index`, start.
 JSON, rewritten atomically every 2 s and on state change: `state` (`starting`, `syncing`, `ready`,
 `node_unreachable`, `error`), `node` (`reachable`, `height`, `syncing`), `index` (height, `pct`,
 `blocks_per_s`, `eta_s`, `db_bytes`) and `electrum`; `index_engine` is `compact-index 2`. Wallets are accepted only when the index has
-reached the node tip and the node itself is not in initial block download (`node.syncing`; the
-index state is `waiting_for_node` while it is). A fatal index error (it no longer matches the node,
+reached the node tip and the node itself is not still syncing (`node.syncing`; the index state is
+`waiting_for_node` while it is). The node counts as syncing when `getblockchaininfo` reports
+`initialblockdownload: true`, or when it gives both `blocks` and `headers` and `headers` is more than
+6 above `blocks` (the official node can report false while far behind); missing fields do not hold
+the service back. A fatal index error (it no longer matches the node,
 or a reorganization deeper than 1000 blocks) sets `state` to `error`, closes the Electrum port and
 drops the clients: stop, delete `data_dir/index`, start. An unreachable node only pauses sync.
 
