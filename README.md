@@ -70,6 +70,10 @@ reached the node tip and the node itself is not still syncing (`node.syncing`; t
 the service back. A fatal index error (it no longer matches the node,
 or a reorganization deeper than 1000 blocks) sets `state` to `error`, closes the Electrum port and
 drops the clients: stop, delete `data_dir/index`, start. An unreachable node only pauses sync.
+When the node cannot serve a block it should have, the index waits (5 s growing to 60 s); after 30
+minutes in which the node does not report syncing, `error` becomes "the node does not have block
+<height>. If the node is pruned, wallet connections cannot work." The 30-minute clock for a missing
+block restarts whenever the node reports syncing again or the service restarts.
 
 ## Limits
 

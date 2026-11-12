@@ -282,7 +282,7 @@ impl Session {
         true
     }
 
-    fn read_failed(&mut self, hash: Hash, error: &RpcError, now: Instant) {
+    pub(super) fn read_failed(&mut self, hash: Hash, error: &RpcError, now: Instant) {
         if !self.subs.contains_key(&hash) {
             self.retry.remove(&hash);
             return;
@@ -628,6 +628,24 @@ mod tests {
         assert!(sent[0]["params"][1].is_string());
         assert!(r.session.retry.is_empty());
         assert!(r.core.watch.pending().is_empty(), "the read recorded its state");
+    }
+
+    #[tokio::test]
+    async fn a_repeated_subscribe_that_fails_puts_the_script_into_the_retry_set() {
+        use crate::testutil::*;
+        let mut r = rig(6, 100).await;
+        let s0 = sh(S0);
+        let params = serde_json::json!([hex::encode(s0)]);
+        let first = ask(&mut r.session, "blockchain.scripthash.subscribe", params.clone()).await;
+        assert!(first["result"].is_string());
+        r.core.watch.forget_state(&s0);
+        r.core.forget_blocks();
+        r.node.forced.lock().unwrap().insert("getblock".into(), (-1, "boom".into()));
+        let again = ask(&mut r.session, "blockchain.scripthash.subscribe", params).await;
+        assert!(again.get("error").is_some(), "{again}");
+        assert!(r.session.retry.contains_key(&s0), "the failed repeat is retried");
+        assert_eq!(r.core.watch.pending(), vec![s0]);
+        assert!(r.session.next_retry().is_some());
     }
 
     #[tokio::test]

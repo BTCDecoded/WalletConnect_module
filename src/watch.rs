@@ -97,6 +97,7 @@ impl Watch {
         let mut inner = self.lock();
         if inner.refs.contains_key(script) {
             inner.pending.remove(script);
+            // A script that becomes small again stays silent until it is unsubscribed or subscribed again.
             inner.too_large.insert(*script);
         }
     }

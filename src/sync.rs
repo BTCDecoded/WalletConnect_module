@@ -289,7 +289,17 @@ impl Syncer {
         match self.sync_round().await {
             Ok(()) => Ok(Step::Worked),
             Err(e) => match e.downcast_ref::<MissingBlock>() {
-                Some(missing) => self.on_missing(missing.0).await,
+                Some(missing) => {
+                    let step = self.on_missing(missing.0).await;
+                    if core.shared.snapshot().ready_latched {
+                        // Wallets are being served: keep unconfirmed payments flowing while the
+                        // index waits. An error here never replaces the waiting state.
+                        if let Err(me) = self.maybe_mempool(force_mempool).await {
+                            tracing::debug!("sync: mempool refresh while waiting: {}", scrub(&format!("{me:#}")));
+                        }
+                    }
+                    step
+                }
                 None => Err(e),
             },
         }
@@ -362,14 +372,16 @@ impl Syncer {
             if failed {
                 p.hole_failed = true;
                 p.error = Some(format!(
-                    "the node does not have block {height}; a pruned node cannot serve wallets"
+                    "the node does not have block {height}. If the node is pruned, wallet connections cannot work."
                 ));
                 p.phase = Phase::Error;
             } else {
                 p.hole_failed = false;
                 p.error = None;
                 if p.phase == Phase::Error {
-                    p.phase = Phase::Backfill;
+                    // The phase it would have without the hole (same rule as `sync_round`).
+                    let behind = p.node_height.saturating_sub(p.indexed_height.map_or(0, |h| h + 1)) + 1;
+                    p.phase = if behind > 3 { Phase::Backfill } else { Phase::Following };
                 }
             }
         });
@@ -1438,6 +1450,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_mempool_is_refreshed_while_a_ready_service_waits_for_a_missing_block() {
+        let r = synced(3).await;
+        assert!(r.chain.is_ready());
+        // The node's count is 4 but block 3 answers -5.
+        let prev = block_hash(&r.node.chain.lock().unwrap()[2]);
+        for raw in extend(prev, 3, 1, 0) {
+            r.node.push(raw);
+        }
+        r.node.missing_heights.lock().unwrap().insert(3);
+        r.chain.watch(&sh(S1));
+        let (id, raw) = free_tx(1);
+        r.node.mempool.lock().unwrap().push((id, raw));
+        let mut events = r.chain.subscribe();
+        assert_eq!(r.syncer.step(false, true).await.unwrap(), secs(5));
+        assert_eq!(r.core.shared.snapshot().waiting_block, Some(3));
+        assert_eq!(r.chain.mempool_entries(&sh(S1)).await.unwrap().len(), 1);
+        assert!(changed_scripts(&mut events).contains(&sh(S1)));
+        // A failing mempool call does not replace the waiting state.
+        r.node.forced.lock().unwrap().insert("getrawmempool".into(), (-32603, "internal".into()));
+        assert_eq!(r.syncer.step(false, true).await.unwrap(), secs(10));
+        assert_eq!(r.core.shared.snapshot().waiting_block, Some(3));
+    }
+
+    #[tokio::test]
     async fn the_wait_for_a_missing_block_starts_again_once_a_block_is_indexed() {
         let r = rig(base(12));
         *r.node.ibd.lock().unwrap() = Some(true);
@@ -1482,11 +1518,16 @@ mod tests {
         assert_eq!(syncer.step(false, false).await.unwrap(), secs(10));
         let status = status_for(&r);
         assert_eq!(status["state"], "error");
-        assert_eq!(status["error"], "the node does not have block 10; a pruned node cannot serve wallets");
+        assert_eq!(status["error"], "the node does not have block 10. If the node is pruned, wallet connections cannot work.");
         assert!(r.chain.is_ready(), "the error alone does not clear the ready latch");
         // Still retried; when the block arrives the error goes away.
         assert_eq!(syncer.step(false, false).await.unwrap(), secs(20));
         assert_eq!(status_for(&r)["state"], "error");
+        // The node reports syncing again: the error goes, and the hole 2 blocks below the tip
+        // does not turn the phase into a backfill.
+        *r.node.ibd.lock().unwrap() = Some(true);
+        assert_eq!(syncer.step(false, false).await.unwrap(), secs(40));
+        assert_eq!(r.core.shared.snapshot().phase, Phase::Following);
         r.node.missing_heights.lock().unwrap().clear();
         assert_eq!(syncer.step(false, false).await.unwrap(), Step::Worked);
         assert_eq!(r.chain.tip().unwrap().unwrap().0, 11);

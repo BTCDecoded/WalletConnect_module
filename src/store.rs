@@ -105,21 +105,36 @@ fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
+/// File names RocksDB (or the Finder) leaves in a folder that never got a `CURRENT` file: such a
+/// folder holds no data and counts as empty.
+fn is_engine_leftover(name: &str) -> bool {
+    matches!(name, "LOCK" | "LOG" | "IDENTITY" | ".DS_Store")
+        || name.starts_with("LOG.old.")
+        || name.starts_with("MANIFEST-")
+        || name.starts_with("OPTIONS-")
+        || name.ends_with(".log")
+}
+
 /// A folder that has files but no RocksDB `CURRENT` file is not ours: the previous engines left
-/// `conf` and `db` (sled) there. Looked at before anything is opened, so nothing is written.
+/// `conf` and `db` (sled) there. Folders with only RocksDB's own housekeeping files (or a
+/// `.DS_Store`) are empty indexes. Looked at before anything is opened, so nothing is written.
+/// A folder that cannot be read is an error of its own, not a format change.
 fn foreign_folder(dir: &Path) -> Result<bool> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Ok(false);
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(anyhow::Error::new(e).context("cannot read the index folder")),
     };
-    let mut any = false;
+    let mut foreign = false;
     for entry in entries {
-        let name = entry?.file_name();
+        let name = entry.context("cannot read the index folder")?.file_name();
+        let name = name.to_string_lossy();
         if name == "CURRENT" {
             return Ok(false);
         }
-        any = true;
+        foreign |= !is_engine_leftover(&name);
     }
-    Ok(any)
+    Ok(foreign)
 }
 
 impl SledStore {
@@ -165,10 +180,12 @@ impl SledStore {
         match store.db.get(SCHEMA_KEY)? {
             Some(marker) if marker.as_slice() == SCHEMA => {}
             Some(_) => return Err(IndexFormatChanged.into()),
-            None if store.db.iterator(IteratorMode::Start).next().is_none() => {
-                store.db.put(SCHEMA_KEY, SCHEMA)?;
-            }
-            None => return Err(IndexFormatChanged.into()),
+            None => match store.db.iterator(IteratorMode::Start).next() {
+                None => store.db.put(SCHEMA_KEY, SCHEMA)?,
+                // A read error is a read error, not a changed format.
+                Some(Err(e)) => return Err(anyhow::Error::new(e).context("cannot read the index")),
+                Some(Ok(_)) => return Err(IndexFormatChanged.into()),
+            },
         }
         Ok(store)
     }
@@ -433,6 +450,49 @@ mod tests {
         assert!(error.downcast_ref::<IndexFormatChanged>().is_some());
         assert!(error.to_string().contains("rebuild the index"));
         assert_eq!(folder_contents(dir.path()), before, "nothing was written, nothing was deleted");
+    }
+
+    #[test]
+    fn a_folder_with_only_engine_leftovers_is_an_empty_index() {
+        for names in [
+            vec!["LOCK", "LOG", "LOG.old.1700000000", "MANIFEST-000004", "OPTIONS-000007", "IDENTITY"],
+            vec![".DS_Store"],
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            for name in &names {
+                std::fs::write(dir.path().join(name), b"x").unwrap();
+            }
+            let store = SledStore::open(dir.path()).unwrap_or_else(|e| panic!("{names:?}: {e:#}"));
+            store.put_block(1, &[1u8; 80], &facts(&[[4u8; 32]], &[], &[])).unwrap();
+            assert_eq!(store.tip().unwrap().unwrap().0, 1);
+        }
+        // A leftover write-ahead log is not a foreign format; RocksDB itself refuses to create a
+        // database over it, and that message is what the user sees.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("000005.log"), b"x").unwrap();
+        assert!(!foreign_folder(dir.path()).unwrap());
+        let error = SledStore::open(dir.path()).err().expect("refused by the engine");
+        assert!(error.downcast_ref::<IndexFormatChanged>().is_none(), "{error:#}");
+        // Anything unknown beside them still refuses, untouched.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("LOCK"), b"").unwrap();
+        std::fs::write(dir.path().join("000009.sst"), b"data").unwrap();
+        let mut before = folder_contents(dir.path());
+        before.sort();
+        let error = SledStore::open(dir.path()).err().expect("refused");
+        assert!(error.downcast_ref::<IndexFormatChanged>().is_some());
+        assert_eq!(folder_contents(dir.path()), before);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_read_is_not_a_format_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not-a-folder");
+        std::fs::write(&file, b"x").unwrap();
+        let error = foreign_folder(&file).err().expect("read_dir of a file fails");
+        assert!(error.downcast_ref::<IndexFormatChanged>().is_none());
+        assert!(error.to_string().contains("cannot read the index folder"));
+        assert!(!foreign_folder(&dir.path().join("missing")).unwrap(), "a missing folder is created later");
     }
 
     #[test]

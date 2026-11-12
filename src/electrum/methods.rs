@@ -3,7 +3,7 @@
 use super::protocol::{Params, RpcError};
 use super::session::{Session, Sub};
 use super::{
-    History, MAX_HEADERS, MAX_SUBSCRIPTIONS, blocking, header_json, chain_err, history_too_large, index_err, is_history_too_large,
+    History, MAX_HEADERS, MAX_SUBSCRIPTIONS, blocking, header_json, chain_err, history_too_large, index_err,
     merkle,
 };
 use crate::block::{from_display_hex, header_hash, to_display_hex};
@@ -260,9 +260,9 @@ async fn scripthash_subscribe(s: &mut Session, p: &Params) -> Result<Value, RpcE
         Err(e) => {
             if new {
                 s.hub.chain.unwatch(&hash);
-            } else if is_history_too_large(&e) {
-                s.hub.chain.mark_too_large(&hash);
-                s.retry.remove(&hash);
+            } else {
+                // Already subscribed: too large is given up, anything else is retried.
+                s.read_failed(hash, &e, std::time::Instant::now());
             }
             return Err(e);
         }
