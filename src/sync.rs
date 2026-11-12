@@ -422,7 +422,7 @@ impl Syncer {
     /// when the block stays missing for a long time on a node that is not syncing.
     async fn on_missing(&self, height: u64) -> Result<Step> {
         let syncing = match self.core.rpc.call("getblockchaininfo", json!([])).await {
-            Ok(info) => Some(node_is_syncing(&info)),
+            Ok(info) => Some(node_is_syncing(&info, None, unix_now())),
             Err(_) => None,
         };
         let (wait, log, failed) = {
@@ -516,17 +516,21 @@ impl Syncer {
     }
 
     /// May the index be declared ready? Not while the node itself is still syncing (its own
-    /// chain is incomplete then), unless `serve_during_node_sync` is set. The node counts as
-    /// syncing when `getblockchaininfo` reports `initialblockdownload: true`, or when it gives both
-    /// `blocks` and `headers` and `headers` is more than `NODE_HEADERS_LEAD` above `blocks` (the
-    /// official node can report false while far behind). Missing fields, or a failed call, do not
-    /// hold readiness back. Asked only until the first time the index is ready.
+    /// chain is incomplete then), unless `serve_during_node_sync` is set. See `node_is_syncing`
+    /// for the rule (headers lead, age of the tip header; the node's own flag only decides when
+    /// `blocks` or `headers` is missing). A failed call does not hold readiness back. Asked only
+    /// until the first time the index is ready, and only when the index is at the node's tip.
     async fn may_become_ready(&self) -> bool {
         if self.core.shared.snapshot().ready_latched {
             return true;
         }
         let syncing = match self.core.rpc.call("getblockchaininfo", json!([])).await {
-            Ok(info) => node_is_syncing(&info),
+            Ok(info) => {
+                // Called only once the index is at the node's best block, so our tip header is
+                // the node's best block header.
+                let tip_time = self.core.store.tip().ok().flatten().map(|(_, header)| header_time(&header));
+                node_is_syncing(&info, tip_time, unix_now())
+            }
             Err(_) => false,
         };
         self.core.shared.update(|p| p.node_syncing = syncing);
@@ -935,14 +939,34 @@ const NODE_BLOCK_NOT_FOUND: i64 = -5;
 /// How far `headers` may lead `blocks` in `getblockchaininfo` before the node counts as syncing.
 const NODE_HEADERS_LEAD: u64 = 6;
 
-/// Is the node still syncing, by its `getblockchaininfo` answer?
-fn node_is_syncing(info: &Value) -> bool {
-    if info.get("initialblockdownload").and_then(Value::as_bool) == Some(true) {
-        return true;
-    }
+/// How old (seconds) the time field of the node's best block may be, against the system clock,
+/// before the node counts as syncing: 6 hours. Bitcoin Core's own `initialblockdownload` flag is
+/// not used when `blocks` and `headers` are given, because it was seen stuck at `true` on a fully
+/// synced node and at `false` while far behind.
+const NODE_TIP_MAX_AGE_SECS: u64 = 6 * 60 * 60;
+
+/// The time field (bytes 68..72, little-endian seconds) of an 80-byte block header.
+fn header_time(header: &Header) -> u64 {
+    u32::from_le_bytes(header[68..72].try_into().expect("4 bytes")) as u64
+}
+
+/// Seconds since the epoch by the system clock.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Is the node still syncing, by its `getblockchaininfo` answer? With both `blocks` and `headers`
+/// given: yes when `headers` is more than `NODE_HEADERS_LEAD` above `blocks`, or when `tip_time`
+/// (the time of the node's best block, `None` if not known) is more than `NODE_TIP_MAX_AGE_SECS`
+/// before `now`; the `initialblockdownload` flag is ignored. Otherwise the flag decides, and a
+/// missing flag means not syncing.
+fn node_is_syncing(info: &Value, tip_time: Option<u64>, now: u64) -> bool {
     match (info.get("blocks").and_then(Value::as_u64), info.get("headers").and_then(Value::as_u64)) {
-        (Some(blocks), Some(headers)) => headers > blocks.saturating_add(NODE_HEADERS_LEAD),
-        _ => false,
+        (Some(blocks), Some(headers)) => {
+            headers > blocks.saturating_add(NODE_HEADERS_LEAD)
+                || tip_time.is_some_and(|t| now.saturating_sub(t) > NODE_TIP_MAX_AGE_SECS)
+        }
+        _ => info.get("initialblockdownload").and_then(Value::as_bool) == Some(true),
     }
 }
 
@@ -1678,6 +1702,90 @@ mod tests {
         *r.node.info_headers.lock().unwrap() = Some(500);
         r.syncer.step(true, false).await.unwrap();
         assert!(r.chain.is_ready());
+    }
+
+    #[tokio::test]
+    async fn caught_up_with_a_fresh_tip_is_ready_although_the_node_flag_says_syncing() {
+        // The real Testnet4 case: blocks 160738, headers 160739, flag stuck at true.
+        let r = rig(base(5));
+        *r.node.ibd.lock().unwrap() = Some(true);
+        *r.node.info_blocks.lock().unwrap() = Some(160_738);
+        *r.node.info_headers.lock().unwrap() = Some(160_739);
+        r.syncer.step(true, false).await.unwrap();
+        assert_eq!(r.chain.tip().unwrap().unwrap().0, 4);
+        assert!(r.chain.is_ready());
+        let status = status_for(&r);
+        assert_eq!((status["state"].clone(), status["node"]["syncing"].clone()), (json!("ready"), json!(false)));
+    }
+
+    #[tokio::test]
+    async fn a_tip_older_than_six_hours_is_not_ready_even_with_headers_level_and_flag_false() {
+        let old = unix_now() - 10 * 3600;
+        let r = rig(extend_at([0; 32], 0, 5, 0, old));
+        *r.node.ibd.lock().unwrap() = Some(false);
+        *r.node.info_blocks.lock().unwrap() = Some(160_738);
+        *r.node.info_headers.lock().unwrap() = Some(160_739);
+        r.syncer.step(true, false).await.unwrap();
+        assert_eq!(r.chain.tip().unwrap().unwrap().0, 4);
+        assert!(!r.chain.is_ready());
+        let status = status_for(&r);
+        assert_eq!(status["index"]["state"], "waiting_for_node");
+        assert_eq!(status["node"]["syncing"], true);
+        // The switch skips the gate for a test against an old or frozen chain.
+        let r = rig(extend_at([0; 32], 0, 5, 0, old));
+        let tuning = SyncTuning { serve_during_node_sync: true, ..SyncTuning::default() };
+        let syncer = Syncer::new(r.core.clone(), Arc::new(AtomicBool::new(false)), tuning);
+        *r.node.info_blocks.lock().unwrap() = Some(100);
+        *r.node.info_headers.lock().unwrap() = Some(100);
+        *r.node.ibd.lock().unwrap() = Some(false);
+        syncer.step(true, false).await.unwrap();
+        assert!(r.chain.is_ready());
+    }
+
+    #[tokio::test]
+    async fn a_tip_five_hours_old_is_still_within_the_limit() {
+        let r = rig(extend_at([0; 32], 0, 5, 0, unix_now() - 5 * 3600));
+        *r.node.ibd.lock().unwrap() = Some(true);
+        *r.node.info_blocks.lock().unwrap() = Some(500);
+        *r.node.info_headers.lock().unwrap() = Some(500);
+        r.syncer.step(true, false).await.unwrap();
+        assert!(r.chain.is_ready());
+    }
+
+    #[test]
+    fn the_syncing_rule_by_fields() {
+        let now = 1_000_000_000;
+        let fresh = Some(now - 60);
+        let old = Some(now - NODE_TIP_MAX_AGE_SECS - 1);
+        let info = |ibd: Option<bool>, blocks: Option<u64>, headers: Option<u64>| {
+            let mut v = json!({});
+            if let Some(b) = ibd {
+                v["initialblockdownload"] = json!(b);
+            }
+            if let Some(b) = blocks {
+                v["blocks"] = json!(b);
+            }
+            if let Some(h) = headers {
+                v["headers"] = json!(h);
+            }
+            v
+        };
+        // Both counts given: the flag is ignored.
+        assert!(!node_is_syncing(&info(Some(true), Some(100), Some(101)), fresh, now));
+        assert!(!node_is_syncing(&info(Some(true), Some(100), Some(106)), fresh, now));
+        assert!(node_is_syncing(&info(Some(false), Some(100), Some(107)), fresh, now));
+        assert!(node_is_syncing(&info(Some(false), Some(100), Some(101)), old, now));
+        assert!(node_is_syncing(&info(None, Some(100), Some(100)), old, now));
+        assert!(!node_is_syncing(&info(None, Some(100), Some(100)), Some(now - NODE_TIP_MAX_AGE_SECS), now));
+        assert!(!node_is_syncing(&info(Some(true), Some(100), Some(100)), None, now));
+        // A tip time in the future is not old.
+        assert!(!node_is_syncing(&info(None, Some(100), Some(100)), Some(now + 5_000), now));
+        // A count missing: the flag decides; no flag, not syncing.
+        assert!(node_is_syncing(&info(Some(true), Some(100), None), fresh, now));
+        assert!(node_is_syncing(&info(Some(true), None, Some(100)), old, now));
+        assert!(!node_is_syncing(&info(Some(false), None, None), old, now));
+        assert!(!node_is_syncing(&info(None, Some(100), None), old, now));
+        assert!(!node_is_syncing(&info(None, None, None), old, now));
     }
 
     #[tokio::test]

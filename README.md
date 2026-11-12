@@ -64,10 +64,12 @@ JSON, rewritten atomically every 2 s and on state change: `state` (`starting`, `
 `node_unreachable`, `error`), `node` (`reachable`, `height`, `syncing`), `index` (height, `pct`,
 `blocks_per_s`, `eta_s`, `db_bytes`) and `electrum`; `index_engine` is `compact-index 2`. Wallets are accepted only when the index has
 reached the node tip and the node itself is not still syncing (`node.syncing`; the index state is
-`waiting_for_node` while it is). The node counts as syncing when `getblockchaininfo` reports
-`initialblockdownload: true`, or when it gives both `blocks` and `headers` and `headers` is more than
-6 above `blocks` (the official node can report false while far behind); missing fields do not hold
-the service back. A fatal index error (it no longer matches the node,
+`waiting_for_node` while it is). The node counts as syncing when `getblockchaininfo` gives both `blocks` and `headers` and `headers` is
+more than 6 above `blocks`, or when the time of the node's best block (the header the index holds for its
+own tip once caught up) is more than 6 hours older than the system clock; the `initialblockdownload` flag
+is ignored then, because the official node was seen reporting `true` fully synced and `false` far behind.
+If `blocks` or `headers` is missing, that flag decides, and without it the node is not syncing.
+`serve_during_node_sync = true` skips the gate (for a test against an old or frozen chain); `node.syncing` is still reported. A fatal index error (it no longer matches the node,
 or a reorganization deeper than 1000 blocks) sets `state` to `error`, closes the Electrum port and
 drops the clients: stop, delete `data_dir/index`, start. An unreachable node only pauses sync.
 When the node cannot serve a block it should have, the index waits (5 s growing to 60 s); after 30

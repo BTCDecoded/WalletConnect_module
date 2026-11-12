@@ -60,13 +60,33 @@ pub fn txid(tx: &Transaction) -> Hash {
     calculate_tx_id(tx)
 }
 
-/// A raw block extending `prev` (internal-order hash) with the given transactions.
+/// The time the fake node's blocks carry by default: ten minutes before the first call in this
+/// test process, so the same inputs always give the same block and a chain looks freshly mined.
+/// `nonce` seconds are added on top (a block's time grows with its height).
+pub fn fresh_time() -> u64 {
+    static BASE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BASE.get_or_init(|| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1_700_000_000);
+        now - 600
+    })
+}
+
+/// A raw block extending `prev` (internal-order hash) with the given transactions; its time is
+/// `fresh_time() + nonce`.
 pub fn mk_block(prev: Hash, nonce: u64, txs: Vec<Transaction>) -> Vec<u8> {
+    mk_block_at(prev, nonce, txs, fresh_time() + nonce)
+}
+
+/// Like `mk_block`, with the header time (seconds since the epoch) given.
+pub fn mk_block_at(prev: Hash, nonce: u64, txs: Vec<Transaction>, timestamp: u64) -> Vec<u8> {
     let header = BlockHeader {
         version: 1,
         prev_block_hash: prev,
         merkle_root: [0; 32],
-        timestamp: 1_700_000_000 + nonce,
+        timestamp,
         bits: 0x1d00ffff,
         nonce,
     };
@@ -80,11 +100,17 @@ pub fn block_hash(raw: &[u8]) -> Hash {
 /// Blocks `from..from+count` on top of `prev`; each coinbase pays 50 to S0. `tag` makes forks
 /// differ. Returns the raw blocks.
 pub fn extend(prev: Hash, from: u64, count: u64, tag: u64) -> Vec<Vec<u8>> {
+    extend_at(prev, from, count, tag, fresh_time())
+}
+
+/// Like `extend`, with block `h` carrying the time `time_base + h + tag * 1_000_000`.
+pub fn extend_at(prev: Hash, from: u64, count: u64, tag: u64, time_base: u64) -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = Vec::new();
     let mut prev = prev;
     for h in from..from + count {
         let cb = tx(h + tag * 1_000_000, &[], &[(50, S0)]);
-        let raw = mk_block(prev, h + tag * 1_000_000, vec![cb]);
+        let nonce = h + tag * 1_000_000;
+        let raw = mk_block_at(prev, nonce, vec![cb], time_base + nonce);
         prev = block_hash(&raw);
         out.push(raw);
     }
