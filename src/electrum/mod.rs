@@ -240,6 +240,11 @@ pub fn history_too_large() -> RpcError {
     RpcError::bad_request("history too large")
 }
 
+pub fn is_history_too_large(error: &RpcError) -> bool {
+    let want = history_too_large();
+    error.code == want.code && error.message == want.message
+}
+
 impl History {
     /// Read the history of a script. A script with more than `max_entries` entries (or one that
     /// is paid at too many heights to look at) is refused with "history too large" without

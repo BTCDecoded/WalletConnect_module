@@ -3,7 +3,7 @@
 use super::protocol::{Params, RpcError};
 use super::session::{Session, Sub};
 use super::{
-    History, MAX_HEADERS, MAX_SUBSCRIPTIONS, blocking, header_json, chain_err, history_too_large, index_err,
+    History, MAX_HEADERS, MAX_SUBSCRIPTIONS, blocking, header_json, chain_err, history_too_large, index_err, is_history_too_large,
     merkle,
 };
 use crate::block::{from_display_hex, header_hash, to_display_hex};
@@ -122,6 +122,7 @@ pub async fn dispatch(s: &mut Session, method: &str, params: Value) -> Result<Va
         "blockchain.scripthash.unsubscribe" => {
             let (hash, _) = scripthash(&p, 0)?;
             let removed = s.subs.remove(&hash).is_some();
+            s.retry.remove(&hash);
             if removed {
                 s.hub.chain.unwatch(&hash);
             }
@@ -247,12 +248,21 @@ async fn scripthash_subscribe(s: &mut Session, p: &Params) -> Result<Value, RpcE
     let new = !s.subs.contains_key(&hash);
     if new {
         s.hub.chain.watch(&hash);
+    } else {
+        // A repeated subscribe tries a script that was given up as too large again.
+        s.hub.chain.retry(&hash);
     }
     let status = match read_history(s, hash, false).await {
-        Ok(history) => history.status(),
+        Ok(history) => {
+            s.retry.remove(&hash);
+            history.status()
+        }
         Err(e) => {
             if new {
                 s.hub.chain.unwatch(&hash);
+            } else if is_history_too_large(&e) {
+                s.hub.chain.mark_too_large(&hash);
+                s.retry.remove(&hash);
             }
             return Err(e);
         }

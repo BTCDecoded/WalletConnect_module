@@ -682,6 +682,22 @@ impl Chain {
         self.core.watch.unwatch(script);
     }
 
+    /// A subscriber asks for a watched script again: lifts a "history too large" marker.
+    pub fn retry(&self, script: &Hash) {
+        self.core.watch.retry(script);
+    }
+
+    /// A refresh of a watched script failed: name it in every change until a read succeeds.
+    pub fn mark_pending(&self, script: &Hash) {
+        self.core.watch.mark_pending(script);
+    }
+
+    /// The history of a watched script is too large: stop naming it until it is unwatched or
+    /// subscribed again.
+    pub fn mark_too_large(&self, script: &Hash) {
+        self.core.watch.mark_too_large(script);
+    }
+
     /// The confirmed state of a script: cached when watched, otherwise computed now (and kept
     /// for a minute, per block generation). A resolution that ran while a block landed (the
     /// watch generation moved) is repeated, up to [`STATE_TRIES`] times, before it is answered.

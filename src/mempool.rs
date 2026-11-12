@@ -122,9 +122,21 @@ fn dedup(mut hashes: Vec<Hash>) -> Vec<Hash> {
 }
 
 /// Watched scripts whose picture changes with this transaction: the watched scripts it pays and
-/// the owners of the watched outpoints it spends.
+/// the owners of the watched outpoints it spends. The pending scripts are not in it: an entry
+/// point that saw any change adds them once (see [`with_pending`]).
 fn touched(core: &Core, tracked: &Tracked) -> Vec<Hash> {
-    core.watch.affected(tracked.outs.iter().map(|(_, owner)| owner), tracked.ins.iter())
+    core.watch.affected_direct(tracked.outs.iter().map(|(_, owner)| owner), tracked.ins.iter())
+}
+
+/// Add every pending script to `changed` when `active` (a transaction came or went in this
+/// cycle). `before` is the pending set read at the start of the cycle: a script resolved
+/// meanwhile was still unknown to the transactions seen early in it, so it is named too.
+fn with_pending(core: &Core, mut changed: Vec<Hash>, before: Vec<Hash>, active: bool) -> Vec<Hash> {
+    if active {
+        changed.extend(before);
+        changed.extend(core.watch.pending());
+    }
+    dedup(changed)
 }
 
 /// A transaction leaves the tracker (dropped by the node, or confirmed). Returns the watched
@@ -164,6 +176,8 @@ pub async fn refresh(core: &Core) -> Result<Vec<Hash>> {
     let listed_set: HashSet<Hash> = listed.iter().copied().collect();
     let mut changed = Vec::new();
     let mut tried: HashSet<Hash> = HashSet::new();
+    let pending_before = core.watch.pending();
+    let mut active = false;
 
     // Removals.
     {
@@ -174,6 +188,7 @@ pub async fn refresh(core: &Core) -> Result<Vec<Hash>> {
             .filter(|id| !listed_set.contains(*id))
             .copied()
             .collect();
+        active |= !gone.is_empty();
         for txid in gone {
             changed.extend(forget(core, &mut state, &txid));
         }
@@ -208,7 +223,10 @@ pub async fn refresh(core: &Core) -> Result<Vec<Hash>> {
         for (txid, answer) in to_fetch.iter().zip(answers) {
             match answer {
                 Ok(value) => match decode_answer(&value, txid) {
-                    Some((raw, tx)) => changed.extend(track(core, &mut state, *txid, raw, &tx)),
+                    Some((raw, tx)) => {
+                        active = true;
+                        changed.extend(track(core, &mut state, *txid, raw, &tx));
+                    }
                     // Bytes that are not that transaction: do not ask again.
                     None => {
                         state.skipped.insert(*txid);
@@ -223,7 +241,7 @@ pub async fn refresh(core: &Core) -> Result<Vec<Hash>> {
             }
         }
     }
-    Ok(dedup(changed))
+    Ok(with_pending(core, changed, pending_before, active))
 }
 
 /// RPC error code for "no such transaction".
@@ -250,8 +268,9 @@ pub async fn fetch_now(core: &Core, txid: &Hash) -> Result<Vec<Hash>> {
     let Some((raw, tx)) = decode_answer(&answer, txid) else {
         return Ok(Vec::new());
     };
+    let before = core.watch.pending();
     let mut state = core.mempool.write().unwrap_or_else(|p| p.into_inner());
-    Ok(dedup(track(core, &mut state, *txid, raw, &tx)))
+    Ok(with_pending(core, track(core, &mut state, *txid, raw, &tx), before, true))
 }
 
 /// A block was indexed. Its transactions are no longer unconfirmed. Tracked transactions that
@@ -259,6 +278,7 @@ pub async fn fetch_now(core: &Core, txid: &Hash) -> Result<Vec<Hash>> {
 /// the scripts they touch list. Returns the watched script hashes that changed that way.
 pub fn after_block(core: &Core, txids: &[Hash]) -> Vec<Hash> {
     let confirmed: HashSet<Hash> = txids.iter().copied().collect();
+    let pending_before = core.watch.pending();
     let mut state = core.mempool.write().unwrap_or_else(|p| p.into_inner());
     let mut changed = Vec::new();
     // Children first: while the parents' outputs and spends are still known.
@@ -268,6 +288,7 @@ pub fn after_block(core: &Core, txids: &[Hash]) -> Vec<Hash> {
             children.insert(*child);
         }
     }
+    let active = !children.is_empty();
     for child in children {
         if let Some(tracked) = state.txs.get(&child) {
             changed.extend(touched(core, tracked));
@@ -280,7 +301,7 @@ pub fn after_block(core: &Core, txids: &[Hash]) -> Vec<Hash> {
             }
         }
     }
-    dedup(changed)
+    with_pending(core, changed, pending_before, active)
 }
 
 /// Fee in satoshis, worked out on demand and remembered. A parent that is tracked gives its
@@ -382,12 +403,14 @@ fn track(core: &Core, state: &mut MempoolState, txid: Hash, raw: Vec<u8>, tx: &T
 /// Drop everything (after a reorg or at start); the next refresh refills it. Returns the
 /// watched script hashes the tracked transactions touched.
 pub fn reset(core: &Core) -> Vec<Hash> {
+    let before = core.watch.pending();
     let mut state = core.mempool.write().unwrap_or_else(|p| p.into_inner());
     let mut changed = Vec::new();
     for tracked in state.txs.values() {
         changed.extend(touched(core, tracked));
     }
+    let active = !state.txs.is_empty();
     state.clear();
     core.watch.clear_mempool_outputs();
-    dedup(changed)
+    with_pending(core, changed, before, active)
 }

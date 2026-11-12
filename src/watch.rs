@@ -33,6 +33,10 @@ struct Inner {
     /// their outpoints are not (fully) known, so `affected` reports them on every change until
     /// a resolve is recorded. A change reported this way makes the session resolve them again.
     pending: HashSet<Hash>,
+    /// Watched scripts whose history was found too large after they were subscribed. Terminal
+    /// until the script is unwatched or subscribed again: not pending, not reported by
+    /// `affected`, not made pending again by a block or a reorganisation.
+    too_large: HashSet<Hash>,
     states: HashMap<Hash, Arc<ScriptState>>,
     order: VecDeque<Hash>,
     /// Bumped whenever cached states are invalidated: a computation that began before the bump
@@ -68,6 +72,46 @@ impl Watch {
         }
     }
 
+    /// A subscriber asks for `script` again (a repeated `subscribe`): a "too large" marker is
+    /// lifted and the script is pending until a resolve is recorded. No-op if not watched.
+    pub fn retry(&self, script: &Hash) {
+        let mut inner = self.lock();
+        if inner.too_large.remove(script) && inner.refs.contains_key(script) {
+            inner.pending.insert(*script);
+        }
+    }
+
+    /// A refresh of a watched script failed: it is pending again, so every change names it
+    /// until a resolve is recorded. Does not touch the generation (no state is invalidated).
+    /// Ignored for scripts that are not watched or are marked too large.
+    pub fn mark_pending(&self, script: &Hash) {
+        let mut inner = self.lock();
+        if inner.refs.contains_key(script) && !inner.too_large.contains(script) {
+            inner.pending.insert(*script);
+        }
+    }
+
+    /// The history of a watched script is too large: terminal until it is unwatched or
+    /// `retry` is called. Ignored for scripts that are not watched.
+    pub fn mark_too_large(&self, script: &Hash) {
+        let mut inner = self.lock();
+        if inner.refs.contains_key(script) {
+            inner.pending.remove(script);
+            inner.too_large.insert(*script);
+        }
+    }
+
+    pub fn is_too_large(&self, script: &Hash) -> bool {
+        self.lock().too_large.contains(script)
+    }
+
+    /// The pending scripts (see `affected`), sorted.
+    pub fn pending(&self) -> Vec<Hash> {
+        let mut out: Vec<Hash> = self.lock().pending.iter().copied().collect();
+        out.sort_unstable();
+        out
+    }
+
     /// One subscriber less; the last one takes the script's state and outpoints with it.
     pub fn unwatch(&self, script: &Hash) {
         let mut inner = self.lock();
@@ -80,6 +124,7 @@ impl Watch {
         }
         inner.refs.remove(script);
         inner.pending.remove(script);
+        inner.too_large.remove(script);
         inner.drop_state(script);
         for op in inner.confirmed_of.remove(script).unwrap_or_default() {
             inner.confirmed.remove(&op);
@@ -105,25 +150,47 @@ impl Watch {
 
     /// The watched scripts among `scripts`, plus the owners of the watched outpoints in `spent`
     /// (confirmed and mempool), plus every pending script (one whose outpoints are not known
-    /// yet, so a spend of its coins cannot be matched), without duplicates.
+    /// yet, so a spend of its coins cannot be matched), without duplicates. Scripts marked too
+    /// large are never named.
     pub fn affected<'a>(
         &self,
         scripts: impl IntoIterator<Item = &'a Hash>,
         spent: impl IntoIterator<Item = &'a (Hash, u32)>,
     ) -> Vec<Hash> {
+        self.collect(scripts, spent, true)
+    }
+
+    /// Like `affected`, without the pending scripts: the mempool tracker asks per transaction
+    /// and adds [`Watch::pending`] once per cycle instead of cloning the set every time.
+    pub fn affected_direct<'a>(
+        &self,
+        scripts: impl IntoIterator<Item = &'a Hash>,
+        spent: impl IntoIterator<Item = &'a (Hash, u32)>,
+    ) -> Vec<Hash> {
+        self.collect(scripts, spent, false)
+    }
+
+    fn collect<'a>(
+        &self,
+        scripts: impl IntoIterator<Item = &'a Hash>,
+        spent: impl IntoIterator<Item = &'a (Hash, u32)>,
+        with_pending: bool,
+    ) -> Vec<Hash> {
         let inner = self.lock();
         if inner.refs.is_empty() {
             return Vec::new();
         }
-        let mut out: HashSet<Hash> = inner.pending.clone();
+        let mut out: HashSet<Hash> = if with_pending { inner.pending.clone() } else { HashSet::new() };
         for script in scripts {
-            if inner.refs.contains_key(script) {
+            if inner.refs.contains_key(script) && !inner.too_large.contains(script) {
                 out.insert(*script);
             }
         }
         for op in spent {
             if let Some(owner) = inner.confirmed.get(op).or_else(|| inner.mempool.get(op)) {
-                out.insert(*owner);
+                if !inner.too_large.contains(owner) {
+                    out.insert(*owner);
+                }
             }
         }
         let mut out: Vec<Hash> = out.into_iter().collect();
@@ -166,6 +233,7 @@ impl Watch {
         }
         inner.confirmed_of.insert(*script, outpoints);
         inner.pending.remove(script);
+        inner.too_large.remove(script);
         inner.drop_state(script);
         inner.states.insert(*script, state);
         inner.order.push_back(*script);
@@ -184,10 +252,18 @@ impl Watch {
         inner.generation += 1;
         for script in scripts {
             inner.drop_state(script);
-            if inner.refs.contains_key(script) {
+            if inner.refs.contains_key(script) && !inner.too_large.contains(script) {
                 inner.pending.insert(*script);
             }
         }
+    }
+
+    /// Test helper: the cached state of a script is evicted and nothing is pending for it.
+    #[cfg(test)]
+    pub fn forget_state(&self, script: &Hash) {
+        let mut inner = self.lock();
+        inner.drop_state(script);
+        inner.pending.remove(script);
     }
 
     /// Drop every cached state (a reorganisation).
@@ -196,7 +272,8 @@ impl Watch {
         inner.generation += 1;
         inner.states.clear();
         inner.order.clear();
-        let watched: Vec<Hash> = inner.refs.keys().copied().collect();
+        let watched: Vec<Hash> =
+            inner.refs.keys().filter(|h| !inner.too_large.contains(*h)).copied().collect();
         inner.pending.extend(watched);
     }
 
@@ -256,6 +333,48 @@ mod tests {
         assert!(w.affected([&a], [&op, &([8u8; 32], 0)]).is_empty(), "outpoints went with it");
         w.unwatch(&a);
         assert!(w.is_watched(&b), "an extra unwatch does nothing");
+    }
+
+    #[test]
+    fn a_too_large_script_is_terminal_until_retried_or_unwatched() {
+        let w = Watch::default();
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        w.mark_too_large(&a);
+        assert!(!w.is_too_large(&a), "not watched: ignored");
+        w.watch(&a);
+        w.watch(&b);
+        w.mark_too_large(&a);
+        assert!(w.is_too_large(&a));
+        assert_eq!(w.affected([&a, &b], std::iter::empty()), vec![b], "never named again");
+        assert_eq!(w.pending(), vec![b]);
+        w.mark_pending(&a);
+        w.invalidate(&[a]);
+        w.invalidate_all();
+        assert_eq!(w.pending(), vec![b], "neither a block nor a reorganisation makes it pending");
+        w.retry(&a);
+        assert!(!w.is_too_large(&a));
+        assert_eq!(w.pending(), vec![a, b]);
+        w.mark_too_large(&a);
+        w.unwatch(&a);
+        w.watch(&a);
+        assert!(!w.is_too_large(&a), "unwatching lifts it");
+    }
+
+    #[test]
+    fn mark_pending_does_not_bump_the_generation_and_needs_a_watched_script() {
+        let w = Watch::default();
+        let a = [1u8; 32];
+        w.mark_pending(&a);
+        assert!(w.pending().is_empty());
+        w.watch(&a);
+        assert!(w.record(&a, w.generation(), state_with(([9u8; 32], 0))));
+        assert!(w.pending().is_empty());
+        let generation = w.generation();
+        w.mark_pending(&a);
+        assert_eq!(w.generation(), generation);
+        assert_eq!(w.pending(), vec![a]);
+        assert!(w.affected_direct(std::iter::empty(), std::iter::empty()).is_empty());
+        assert_eq!(w.affected(std::iter::empty(), std::iter::empty()), vec![a]);
     }
 
     #[test]

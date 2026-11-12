@@ -6,7 +6,7 @@ use super::protocol::{
 };
 use super::{
     CP_CHANGES_PER_MINUTE, Hub, IDLE_TIMEOUT, MAX_BATCH_ITEMS, MAX_LINE, History, header_json,
-    methods,
+    is_history_too_large, methods,
 };
 use crate::chain::{ChainEvent, FETCH_BLOCKS_PER_MINUTE, FETCH_BUDGET, FetchBudget};
 use blvm_protocol::Hash;
@@ -29,6 +29,17 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// A batch answer stops growing here (half the outbox, so the whole line still fits it).
 const BATCH_ANSWER_LIMIT: usize = QUEUE_BYTES / 2;
 
+/// First wait before a script whose refresh failed is read again; it doubles per failure.
+const RETRY_FIRST: Duration = Duration::from_secs(5);
+const RETRY_MAX: Duration = Duration::from_secs(300);
+
+/// A subscribed script whose last refresh failed: when it is tried again by the session's
+/// timer and the wait after the next failure.
+pub struct Retry {
+    pub next: Instant,
+    pub delay: Duration,
+}
+
 /// A subscribed script hash: the text the client used and the status last sent.
 pub struct Sub {
     pub text: String,
@@ -48,6 +59,10 @@ pub struct Session {
     cp_changes: VecDeque<Instant>,
     /// Block reads from the node this session may cause (see [`FETCH_BLOCKS_PER_MINUTE`]).
     pub budget: Arc<FetchBudget>,
+    /// Subscribed scripts whose refresh failed and that this session reads again on a timer
+    /// (see [`Session::on_retry`]). Only subscribed scripts are in it, so it is bounded by the
+    /// subscription cap; it goes with the session.
+    pub retry: HashMap<Hash, Retry>,
 }
 
 /// Bounded queue to the writer task. A client that does not read fills it and is dropped.
@@ -150,6 +165,7 @@ impl Session {
             cp_last: None,
             cp_changes: VecDeque::new(),
             budget: Arc::new(FetchBudget::new(FETCH_BLOCKS_PER_MINUTE)),
+            retry: HashMap::new(),
         }
     }
 
@@ -229,17 +245,27 @@ impl Session {
     }
 
     /// Recompute the status of `hashes` and notify the changed ones. `false` if the client
-    /// cannot take more output.
-    async fn refresh(&mut self, hashes: Vec<Hash>, out: &Outbox) -> bool {
+    /// cannot take more output. Unless `forced`, a script that waits for its retry time is
+    /// skipped (the retry timer reads it). A read that fails is not silent: the script becomes
+    /// pending in the registry and is read again by this session after a growing wait; one
+    /// whose history is too large is given up until it is subscribed again.
+    async fn refresh(&mut self, hashes: Vec<Hash>, out: &Outbox, now: Instant, forced: bool) -> bool {
         if hashes.is_empty() {
             return true;
         }
         let max = self.hub.max_history;
         let mut computed = Vec::with_capacity(hashes.len());
         for h in hashes {
+            if !forced && self.retry.get(&h).is_some_and(|r| r.next > now) {
+                continue;
+            }
             let read = History::read(&self.hub.chain, &h, max, false);
-            if let Ok(history) = FETCH_BUDGET.scope(self.budget.clone(), read).await {
-                computed.push((h, history.status()));
+            match FETCH_BUDGET.scope(self.budget.clone(), read).await {
+                Ok(history) => {
+                    self.retry.remove(&h);
+                    computed.push((h, history.status()));
+                }
+                Err(error) => self.read_failed(h, &error, now),
             }
         }
         for (hash, status) in computed {
@@ -256,6 +282,37 @@ impl Session {
         true
     }
 
+    fn read_failed(&mut self, hash: Hash, error: &RpcError, now: Instant) {
+        if !self.subs.contains_key(&hash) {
+            self.retry.remove(&hash);
+            return;
+        }
+        if is_history_too_large(error) {
+            // The wallet got this error when it subscribed; nothing more is read for it.
+            self.hub.chain.mark_too_large(&hash);
+            self.retry.remove(&hash);
+            return;
+        }
+        self.hub.chain.mark_pending(&hash);
+        let delay = match self.retry.get(&hash) {
+            Some(r) => (r.delay * 2).min(RETRY_MAX),
+            None => RETRY_FIRST,
+        };
+        self.retry.insert(hash, Retry { next: now + delay, delay });
+    }
+
+    /// When the retry timer should fire next; `None` when no script waits.
+    pub fn next_retry(&self) -> Option<Instant> {
+        self.retry.values().map(|r| r.next).min()
+    }
+
+    /// Read again the scripts whose retry time has come, under the session's block budget.
+    async fn on_retry(&mut self, now: Instant, out: &Outbox) -> bool {
+        self.retry.retain(|h, _| self.subs.contains_key(h));
+        let due: Vec<Hash> = self.retry.iter().filter(|(_, r)| r.next <= now).map(|(h, _)| *h).collect();
+        self.refresh(due, out, now, true).await
+    }
+
     async fn on_event(&mut self, event: Result<ChainEvent, broadcast::error::RecvError>, out: &Outbox) -> bool {
         match event {
             Ok(ChainEvent::NewTip { height, header }) => {
@@ -267,7 +324,7 @@ impl Session {
             }
             Ok(ChainEvent::ScriptsChanged(changed)) => {
                 let wanted: Vec<Hash> = changed.into_iter().filter(|h| self.subs.contains_key(h)).collect();
-                self.refresh(wanted, out).await
+                self.refresh(wanted, out, Instant::now(), false).await
             }
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 // Events were missed: bring the client up to date.
@@ -280,7 +337,7 @@ impl Session {
                     }
                 }
                 let all: Vec<Hash> = self.subs.keys().copied().collect();
-                self.refresh(all, out).await
+                self.refresh(all, out, Instant::now(), false).await
             }
             Err(broadcast::error::RecvError::Closed) => false,
         }
@@ -304,6 +361,14 @@ async fn write_loop<W: AsyncWrite + Unpin>(
         }
     }
     let _ = tokio::time::timeout(timeout, out.shutdown()).await;
+}
+
+/// Sleep until `at`; never wakes when there is nothing to retry.
+async fn retry_timer(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
+        None => std::future::pending::<()>().await,
+    }
 }
 
 /// Serve one connection until it ends. The client is already registered under `id`.
@@ -335,6 +400,16 @@ pub async fn run(stream: TcpStream, hub: Arc<Hub>, id: u64, mut stop: watch::Rec
                     biased;
                     _ = stop.changed() => break,
                     keep = session.on_event(event, &outbox) => keep,
+                };
+                if !keep {
+                    break;
+                }
+            }
+            _ = retry_timer(session.next_retry()) => {
+                let keep = tokio::select! {
+                    biased;
+                    _ = stop.changed() => break,
+                    keep = session.on_retry(Instant::now(), &outbox) => keep,
                 };
                 if !keep {
                     break;
@@ -401,6 +476,8 @@ mod tests {
 
     struct Rig {
         node: std::sync::Arc<crate::testutil::FakeNode>,
+        core: Arc<crate::chain::Core>,
+        syncer: crate::sync::Syncer,
         session: Session,
         _dir: tempfile::TempDir,
     }
@@ -416,8 +493,8 @@ mod tests {
         let syncer = Syncer::new(core.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)), SyncTuning::default());
         syncer.step(true, false).await.unwrap();
         let shared: Arc<Shared> = core.shared.clone();
-        let hub = Hub::with_max_history(Chain::new(core), shared, 4, max_history);
-        Rig { node, session: Session::new(1, hub), _dir: dir }
+        let hub = Hub::with_max_history(Chain::new(core.clone()), shared, 4, max_history);
+        Rig { node, core, syncer, session: Session::new(1, hub), _dir: dir }
     }
 
     async fn ask(s: &mut Session, method: &str, params: Value) -> Value {
@@ -494,6 +571,134 @@ mod tests {
             assert!(a["error"]["message"].as_str().unwrap().contains("too large"));
         }
         let _ = &r.node;
+    }
+
+    fn outbox() -> (Outbox, mpsc::Receiver<String>) {
+        let (tx, rx) = mpsc::channel(64);
+        (Outbox { tx, queued: Arc::new(AtomicUsize::new(0)) }, rx)
+    }
+
+    fn notified(rx: &mut mpsc::Receiver<String>) -> Vec<Value> {
+        let mut out = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            out.push(serde_json::from_str(&line).unwrap());
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn a_mempool_change_whose_read_failed_is_delivered_by_the_retry_alone() {
+        use crate::testutil::*;
+        let mut r = rig(6, 100).await;
+        let (out, mut rx) = outbox();
+        let s0 = sh(S0);
+        let before = ask(&mut r.session, "blockchain.scripthash.subscribe", serde_json::json!([hex::encode(s0)])).await;
+        assert!(before.get("error").is_none());
+        // The cached state is gone (evicted) and the node cannot serve blocks right now.
+        r.core.watch.forget_state(&s0);
+        r.core.forget_blocks();
+        r.node.forced.lock().unwrap().insert("getblock".into(), (-1, "boom".into()));
+        assert!(r.core.watch.pending().is_empty(), "nothing is pending: a mempool-only change");
+        let paying = tx(77, &[], &[(5, S0)]);
+        r.node.mempool.lock().unwrap().push((txid(&paying), raw_tx(&paying)));
+        let changed = crate::mempool::refresh(&r.core).await.unwrap();
+        assert_eq!(changed, vec![s0]);
+
+        let t0 = Instant::now();
+        assert!(r.session.refresh(changed, &out, t0, false).await);
+        assert!(notified(&mut rx).is_empty(), "the read failed: nothing to say yet");
+        assert_eq!(r.core.watch.pending(), vec![s0], "pending in the registry");
+        assert_eq!(r.session.retry.get(&s0).unwrap().delay, RETRY_FIRST);
+        assert_eq!(r.session.next_retry(), Some(t0 + RETRY_FIRST));
+
+        // Another event inside the wait does not read it again.
+        let calls = r.node.methods.lock().unwrap().len();
+        assert!(r.session.refresh(vec![s0], &out, t0 + Duration::from_secs(1), false).await);
+        assert_eq!(r.node.methods.lock().unwrap().len(), calls, "skipped while it waits");
+
+        // The node is back; no chain event comes, only the timer.
+        r.node.forced.lock().unwrap().clear();
+        assert!(r.session.on_retry(t0 + Duration::from_secs(2), &out).await);
+        assert!(notified(&mut rx).is_empty(), "not due yet");
+        assert!(r.session.on_retry(t0 + RETRY_FIRST, &out).await);
+        let sent = notified(&mut rx);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["method"], "blockchain.scripthash.subscribe");
+        assert_eq!(sent[0]["params"][0], hex::encode(s0));
+        assert!(sent[0]["params"][1].is_string());
+        assert!(r.session.retry.is_empty());
+        assert!(r.core.watch.pending().is_empty(), "the read recorded its state");
+    }
+
+    #[tokio::test]
+    async fn a_script_that_became_too_large_is_given_up_until_it_is_subscribed_again() {
+        use crate::testutil::*;
+        let mut r = rig(6, 5).await;
+        let (out, mut rx) = outbox();
+        let s0 = sh(S0);
+        let mut events = r.session.hub.chain.subscribe();
+        let ok = ask(&mut r.session, "blockchain.scripthash.subscribe", serde_json::json!([hex::encode(s0)])).await;
+        assert!(ok["result"].is_string(), "five heights fit a cap of five");
+        // A sixth block pays it: the history is now over the cap.
+        let tip = r.node.chain.lock().unwrap().last().unwrap().clone();
+        let block = mk_block(block_hash(&tip), 900, vec![tx(900, &[], &[(1, S0)])]);
+        r.node.push(block);
+        r.syncer.step(false, false).await.unwrap();
+        let mut seen = false;
+        while let Ok(event) = events.try_recv() {
+            seen |= matches!(&event, ChainEvent::ScriptsChanged(l) if l.contains(&s0));
+            assert!(r.session.on_event(Ok(event), &out).await);
+        }
+        assert!(seen, "the block named the script");
+        assert!(notified(&mut rx).is_empty());
+        assert!(r.core.watch.is_too_large(&s0));
+        assert!(r.session.retry.is_empty(), "no retry for a terminal result");
+        assert!(!r.core.watch.affected(std::iter::empty(), std::iter::empty()).contains(&s0));
+
+        // Later blocks, even one that pays the script, do not name it or read it again.
+        let tip = r.node.chain.lock().unwrap().last().unwrap().clone();
+        let block = mk_block(block_hash(&tip), 901, vec![tx(901, &[], &[(1, S0)])]);
+        r.node.push(block);
+        r.syncer.step(false, false).await.unwrap();
+        while let Ok(event) = events.try_recv() {
+            if let ChainEvent::ScriptsChanged(list) = &event {
+                assert!(!list.contains(&s0), "not named: {list:?}");
+            }
+            assert!(r.session.on_event(Ok(event), &out).await);
+        }
+        assert!(r.core.watch.is_too_large(&s0));
+
+        // A later subscribe tries again (and gives up again, with the error).
+        let again = ask(&mut r.session, "blockchain.scripthash.subscribe", serde_json::json!([hex::encode(s0)])).await;
+        assert_eq!(again["error"]["message"], "history too large");
+        assert!(r.core.watch.is_too_large(&s0));
+        assert!(r.session.subs.contains_key(&s0));
+    }
+
+    #[tokio::test]
+    async fn a_script_that_keeps_failing_backs_off_up_to_five_minutes() {
+        use crate::testutil::*;
+        let mut r = rig(6, 100).await;
+        let (out, mut rx) = outbox();
+        let s0 = sh(S0);
+        ask(&mut r.session, "blockchain.scripthash.subscribe", serde_json::json!([hex::encode(s0)])).await;
+        r.core.watch.forget_state(&s0);
+        r.core.forget_blocks();
+        r.node.forced.lock().unwrap().insert("getblock".into(), (-1, "boom".into()));
+        let mut now = Instant::now();
+        r.session.refresh(vec![s0], &out, now, false).await;
+        let mut delays = vec![r.session.retry[&s0].delay.as_secs()];
+        for _ in 0..8 {
+            now = r.session.next_retry().unwrap();
+            r.session.on_retry(now, &out).await;
+            delays.push(r.session.retry[&s0].delay.as_secs());
+        }
+        assert_eq!(delays, vec![5, 10, 20, 40, 80, 160, 300, 300, 300]);
+        assert!(notified(&mut rx).is_empty());
+        // Unsubscribing drops the retry.
+        let gone = ask(&mut r.session, "blockchain.scripthash.unsubscribe", serde_json::json!([hex::encode(s0)])).await;
+        assert_eq!(gone["result"], true);
+        assert!(r.session.retry.is_empty());
     }
 
     #[tokio::test]
