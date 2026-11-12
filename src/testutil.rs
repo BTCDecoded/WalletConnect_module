@@ -120,6 +120,9 @@ pub struct FakeNode {
     /// Heights of the current chain for which `getblock` answers -5 "Block not found" while
     /// `getblockhash` still answers (a node that is still filling its chain).
     pub missing_heights: Mutex<HashSet<usize>>,
+    /// Heights for which `getblockhash` answers the hash of this block instead of the one on
+    /// the chain (a height index that is inconsistent with the best chain after a tip reorg).
+    pub height_override: Mutex<HashMap<usize, Vec<u8>>>,
 }
 
 impl FakeNode {
@@ -190,10 +193,16 @@ impl FakeNode {
             "getbestblockhash" => {
                 ok(json!(to_display_hex(&block_hash(chain.last().expect("chain")))))
             }
-            "getblockhash" => match params[0].as_u64().and_then(|h| chain.get(h as usize)) {
-                Some(raw) => ok(json!(to_display_hex(&block_hash(raw)))),
-                None => err(-5, "Block not found"),
-            },
+            "getblockhash" => {
+                let height = params[0].as_u64().map(|h| h as usize);
+                if let Some(raw) = height.and_then(|h| self.height_override.lock().unwrap().get(&h).cloned()) {
+                    return ok(json!(to_display_hex(&block_hash(&raw))));
+                }
+                match height.and_then(|h| chain.get(h)) {
+                    Some(raw) => ok(json!(to_display_hex(&block_hash(raw)))),
+                    None => err(-5, "Block not found"),
+                }
+            }
             "getblock" => {
                 if let Some(raw) = self.getblock_override.lock().unwrap().as_ref() {
                     return ok(json!(hex::encode(raw)));
@@ -216,7 +225,8 @@ impl FakeNode {
             }
             "getblockheader" => {
                 let wanted = params[0].as_str().and_then(from_display_hex);
-                match chain.iter().find(|raw| Some(sha256d(&raw[..80])) == wanted) {
+                let stale = self.stale.lock().unwrap();
+                match chain.iter().chain(stale.iter()).find(|raw| Some(sha256d(&raw[..80])) == wanted) {
                     Some(raw) => ok(json!(hex::encode(&raw[..80]))),
                     None => err(-5, "Block not found"),
                 }
