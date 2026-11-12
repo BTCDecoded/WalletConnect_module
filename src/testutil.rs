@@ -149,6 +149,11 @@ pub struct FakeNode {
     /// Heights for which `getblockhash` answers the hash of this block instead of the one on
     /// the chain (a height index that is inconsistent with the best chain after a tip reorg).
     pub height_override: Mutex<HashMap<usize, Vec<u8>>>,
+    /// Heights for which `getblockhash` answers an internal error (-32603).
+    pub hash_fail_heights: Mutex<HashSet<usize>>,
+    /// Applied once, right after the next `getbestblockhash` was answered: `reorg(height, blocks)`
+    /// (a block that arrives, or a reorganisation, between two calls of a round).
+    pub after_best: Mutex<Option<(usize, Vec<Vec<u8>>)>>,
 }
 
 impl FakeNode {
@@ -182,6 +187,31 @@ impl FakeNode {
     }
 
     fn handle(&self, request: &Value) -> Value {
+        let answer = self.answer(request);
+        if request["method"].as_str() == Some("getbestblockhash") {
+            if let Some((height, blocks)) = self.after_best.lock().unwrap().take() {
+                self.reorg(height, blocks);
+            }
+        }
+        answer
+    }
+
+    /// Height of a known block by hash: its place on the chain, or for a stale block, the place
+    /// of its first ancestor on the chain plus the distance.
+    fn height_of(chain: &[Vec<u8>], stale: &[Vec<u8>], hash: Hash) -> Option<usize> {
+        let mut hash = hash;
+        let mut distance = 0;
+        loop {
+            if let Some(i) = chain.iter().position(|raw| block_hash(raw) == hash) {
+                return Some(i + distance);
+            }
+            let raw = stale.iter().find(|raw| block_hash(raw) == hash)?;
+            hash = raw[4..36].try_into().unwrap();
+            distance += 1;
+        }
+    }
+
+    fn answer(&self, request: &Value) -> Value {
         let id = request["id"].clone();
         let method = request["method"].as_str().unwrap_or("").to_string();
         self.methods.lock().unwrap().push(method.clone());
@@ -221,6 +251,9 @@ impl FakeNode {
             }
             "getblockhash" => {
                 let height = params[0].as_u64().map(|h| h as usize);
+                if height.is_some_and(|h| self.hash_fail_heights.lock().unwrap().contains(&h)) {
+                    return err(-32603, "internal");
+                }
                 if let Some(raw) = height.and_then(|h| self.height_override.lock().unwrap().get(&h).cloned()) {
                     return ok(json!(to_display_hex(&block_hash(&raw))));
                 }
@@ -252,7 +285,20 @@ impl FakeNode {
             "getblockheader" => {
                 let wanted = params[0].as_str().and_then(from_display_hex);
                 let stale = self.stale.lock().unwrap();
-                match chain.iter().chain(stale.iter()).find(|raw| Some(sha256d(&raw[..80])) == wanted) {
+                let found = chain.iter().chain(stale.iter()).find(|raw| Some(sha256d(&raw[..80])) == wanted);
+                match found {
+                    // Like the real node: verbose unless `false` is given.
+                    Some(raw) if params[1].as_bool() != Some(false) => {
+                        let hash = block_hash(raw);
+                        let height = Self::height_of(&chain, &stale, hash);
+                        let time = u32::from_le_bytes(raw[68..72].try_into().unwrap());
+                        ok(json!({
+                            "hash": to_display_hex(&hash),
+                            "height": height,
+                            "time": time,
+                            "previousblockhash": to_display_hex(&raw[4..36].try_into().unwrap()),
+                        }))
+                    }
                     Some(raw) => ok(json!(hex::encode(&raw[..80]))),
                     None => err(-5, "Block not found"),
                 }

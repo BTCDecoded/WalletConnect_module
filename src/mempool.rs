@@ -164,6 +164,13 @@ fn forget(core: &Core, state: &mut MempoolState, txid: &Hash) -> Vec<Hash> {
 
 /// One refresh cycle. Returns the watched script hashes whose mempool picture changed.
 pub async fn refresh(core: &Core) -> Result<Vec<Hash>> {
+    refresh_with(core, true).await
+}
+
+/// One refresh cycle. With `drop_gone` false only new transactions are added: tracked ones the
+/// node no longer lists stay (used while the index waits for a block the node already has
+/// connected, whose transactions have left the node's mempool but are not indexed yet).
+pub async fn refresh_with(core: &Core, drop_gone: bool) -> Result<Vec<Hash>> {
     let listing = match core.rpc.call("getrawmempool", json!([false])).await {
         Ok(Value::Array(items)) => items,
         Ok(_) => return Err(anyhow!("getrawmempool returned no list")),
@@ -180,7 +187,7 @@ pub async fn refresh(core: &Core) -> Result<Vec<Hash>> {
     let mut active = false;
 
     // Removals.
-    {
+    if drop_gone {
         let mut state = core.mempool.write().unwrap_or_else(|p| p.into_inner());
         let gone: Vec<Hash> = state
             .txs

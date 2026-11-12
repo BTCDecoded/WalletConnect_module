@@ -56,7 +56,9 @@ impl Gateway {
             Err(e) => {
                 // An index in another format is never touched: say so in the status file (state
                 // `error`) and stop. The user deletes the index folder and starts again.
-                if e.downcast_ref::<store::IndexFormatChanged>().is_some() {
+                if e.downcast_ref::<store::IndexFormatChanged>().is_some()
+                    || e.downcast_ref::<store::IndexDamaged>().is_some()
+                {
                     let text = e.to_string();
                     shared.update(|p| {
                         p.phase = status::Phase::Error;

@@ -43,6 +43,19 @@ impl std::fmt::Display for IndexFormatChanged {
 
 impl std::error::Error for IndexFormatChanged {}
 
+/// The index folder has RocksDB data files (a write-ahead log or a manifest) but no `CURRENT`
+/// file: it is damaged. It is left untouched; the user rebuilds the index.
+#[derive(Debug)]
+pub struct IndexDamaged;
+
+impl std::fmt::Display for IndexDamaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("index folder is damaged, rebuild the index")
+    }
+}
+
+impl std::error::Error for IndexDamaged {}
+
 fn header_key(height: u32) -> [u8; 5] {
     let mut key = [b'H', 0, 0, 0, 0];
     key[1..].copy_from_slice(&height.to_be_bytes());
@@ -105,36 +118,57 @@ fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// File names RocksDB (or the Finder) leaves in a folder that never got a `CURRENT` file: such a
-/// folder holds no data and counts as empty.
+/// File names RocksDB (or the Finder) leaves in a folder that never got a `CURRENT` file and
+/// that hold no data: such a folder counts as empty.
 fn is_engine_leftover(name: &str) -> bool {
     matches!(name, "LOCK" | "LOG" | "IDENTITY" | ".DS_Store")
         || name.starts_with("LOG.old.")
-        || name.starts_with("MANIFEST-")
         || name.starts_with("OPTIONS-")
-        || name.ends_with(".log")
 }
 
-/// A folder that has files but no RocksDB `CURRENT` file is not ours: the previous engines left
-/// `conf` and `db` (sled) there. Folders with only RocksDB's own housekeeping files (or a
-/// `.DS_Store`) are empty indexes. Looked at before anything is opened, so nothing is written.
-/// A folder that cannot be read is an error of its own, not a format change.
-fn foreign_folder(dir: &Path) -> Result<bool> {
+/// RocksDB data files: a write-ahead log (`*.log`) or a manifest.
+fn is_engine_data(name: &str) -> bool {
+    name.starts_with("MANIFEST-") || name.ends_with(".log")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Folder {
+    /// Missing, empty, only leftovers, or a RocksDB database (`CURRENT` present).
+    Usable,
+    /// Files of another engine or anything unknown (the previous engines left `conf` and `db`).
+    Foreign,
+    /// RocksDB data files without `CURRENT`.
+    Damaged,
+}
+
+/// What the index folder holds, looked at before anything is opened, so nothing is written. A
+/// folder that cannot be read is an error of its own, not a format change.
+fn inspect_folder(dir: &Path) -> Result<Folder> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Folder::Usable),
         Err(e) => return Err(anyhow::Error::new(e).context("cannot read the index folder")),
     };
-    let mut foreign = false;
+    let (mut foreign, mut data) = (false, false);
     for entry in entries {
         let name = entry.context("cannot read the index folder")?.file_name();
         let name = name.to_string_lossy();
         if name == "CURRENT" {
-            return Ok(false);
+            return Ok(Folder::Usable);
         }
-        foreign |= !is_engine_leftover(&name);
+        if is_engine_data(&name) {
+            data = true;
+        } else {
+            foreign |= !is_engine_leftover(&name);
+        }
     }
-    Ok(foreign)
+    Ok(if foreign {
+        Folder::Foreign
+    } else if data {
+        Folder::Damaged
+    } else {
+        Folder::Usable
+    })
 }
 
 impl SledStore {
@@ -150,8 +184,10 @@ impl SledStore {
     /// Memory: one shared LRU block cache (`cache_mb`, it also holds the index and filter blocks),
     /// at most two write buffers of 32 MiB, 256 open files, no memory-mapped reads.
     pub fn open_with_cache(dir: &Path, cache_mb: u64) -> Result<Self> {
-        if foreign_folder(dir)? {
-            return Err(IndexFormatChanged.into());
+        match inspect_folder(dir)? {
+            Folder::Usable => {}
+            Folder::Foreign => return Err(IndexFormatChanged.into()),
+            Folder::Damaged => return Err(IndexDamaged.into()),
         }
         let cache = Cache::new_lru_cache(usize::try_from(cache_mb.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX));
         let mut table = BlockBasedOptions::default();
@@ -455,7 +491,7 @@ mod tests {
     #[test]
     fn a_folder_with_only_engine_leftovers_is_an_empty_index() {
         for names in [
-            vec!["LOCK", "LOG", "LOG.old.1700000000", "MANIFEST-000004", "OPTIONS-000007", "IDENTITY"],
+            vec!["LOCK", "LOG", "LOG.old.1700000000", "OPTIONS-000007", "IDENTITY"],
             vec![".DS_Store"],
         ] {
             let dir = tempfile::tempdir().unwrap();
@@ -466,13 +502,19 @@ mod tests {
             store.put_block(1, &[1u8; 80], &facts(&[[4u8; 32]], &[], &[])).unwrap();
             assert_eq!(store.tip().unwrap().unwrap().0, 1);
         }
-        // A leftover write-ahead log is not a foreign format; RocksDB itself refuses to create a
-        // database over it, and that message is what the user sees.
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("000005.log"), b"x").unwrap();
-        assert!(!foreign_folder(dir.path()).unwrap());
-        let error = SledStore::open(dir.path()).err().expect("refused by the engine");
-        assert!(error.downcast_ref::<IndexFormatChanged>().is_none(), "{error:#}");
+        // A write-ahead log or a manifest without `CURRENT`: damaged, refused, left untouched.
+        for names in [vec!["000005.log"], vec!["MANIFEST-000004"], vec!["LOCK", "LOG", "MANIFEST-000004", "000005.log"]] {
+            let dir = tempfile::tempdir().unwrap();
+            for name in &names {
+                std::fs::write(dir.path().join(name), b"x").unwrap();
+            }
+            let before = folder_contents(dir.path());
+            assert_eq!(inspect_folder(dir.path()).unwrap(), Folder::Damaged, "{names:?}");
+            let error = SledStore::open(dir.path()).err().expect("refused");
+            assert!(error.downcast_ref::<IndexDamaged>().is_some(), "{error:#}");
+            assert_eq!(error.to_string(), "index folder is damaged, rebuild the index");
+            assert_eq!(folder_contents(dir.path()), before, "{names:?}: nothing written or deleted");
+        }
         // Anything unknown beside them still refuses, untouched.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("LOCK"), b"").unwrap();
@@ -489,10 +531,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("not-a-folder");
         std::fs::write(&file, b"x").unwrap();
-        let error = foreign_folder(&file).err().expect("read_dir of a file fails");
+        let error = inspect_folder(&file).err().expect("read_dir of a file fails");
         assert!(error.downcast_ref::<IndexFormatChanged>().is_none());
         assert!(error.to_string().contains("cannot read the index folder"));
-        assert!(!foreign_folder(&dir.path().join("missing")).unwrap(), "a missing folder is created later");
+        assert_eq!(inspect_folder(&dir.path().join("missing")).unwrap(), Folder::Usable, "a missing folder is created later");
     }
 
     #[test]
