@@ -117,6 +117,9 @@ pub struct FakeNode {
     pub getblock_delay_ms: std::sync::atomic::AtomicU64,
     /// When set, every `getblock` answers with these bytes whatever hash was asked for.
     pub getblock_override: Mutex<Option<Vec<u8>>>,
+    /// Heights of the current chain for which `getblock` answers -5 "Block not found" while
+    /// `getblockhash` still answers (a node that is still filling its chain).
+    pub missing_heights: Mutex<HashSet<usize>>,
 }
 
 impl FakeNode {
@@ -200,10 +203,14 @@ impl FakeNode {
                 let found = chain
                     .iter()
                     .chain(stale.iter())
-                    .find(|raw| Some(sha256d(&raw[..80])) == wanted);
+                    .enumerate()
+                    .find(|(_, raw)| Some(sha256d(&raw[..80])) == wanted);
                 match found {
+                    Some((i, _)) if i < chain.len() && self.missing_heights.lock().unwrap().contains(&i) => {
+                        err(-5, "Block not found")
+                    }
                     // Like the real node: no body for the genesis block.
-                    Some(raw) if wanted != Some(block_hash(&chain[0])) => ok(json!(hex::encode(raw))),
+                    Some((_, raw)) if wanted != Some(block_hash(&chain[0])) => ok(json!(hex::encode(raw))),
                     _ => err(-5, "Block not found"),
                 }
             }

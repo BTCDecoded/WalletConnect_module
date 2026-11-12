@@ -36,6 +36,12 @@ pub struct SyncTuning {
     pub fatal_wait: Duration,
     /// Become ready even while the node itself reports initial block download.
     pub serve_during_node_sync: bool,
+    /// First wait, and the cap of the growing wait, while the node lacks a block below its own
+    /// count (it fills such holes later).
+    pub missing_wait_min: Duration,
+    pub missing_wait_max: Duration,
+    /// How long a block stays missing on a node that is not syncing before it is an error.
+    pub missing_error_after: Duration,
 }
 
 impl Default for SyncTuning {
@@ -49,6 +55,9 @@ impl Default for SyncTuning {
             error_wait: Duration::from_secs(10),
             fatal_wait: Duration::from_secs(60),
             serve_during_node_sync: false,
+            missing_wait_min: Duration::from_secs(5),
+            missing_wait_max: Duration::from_secs(60),
+            missing_error_after: Duration::from_secs(30 * 60),
         }
     }
 }
@@ -66,8 +75,23 @@ impl std::fmt::Display for FatalSync {
 
 impl std::error::Error for FatalSync {}
 
+/// The node answered "block not found" (-5) for a height at or below its own block count: it
+/// does not have that block yet. Not an error of the gateway; the round waits and tries again.
+#[derive(Debug)]
+pub struct MissingBlock(pub u64);
+
+impl std::fmt::Display for MissingBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the node does not have block {} yet", self.0)
+    }
+}
+
+impl std::error::Error for MissingBlock {}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Step {
+    /// A block the node does not have yet blocks the index; look again after this wait.
+    Waiting(Duration),
     /// Blocks were indexed or a reorg was handled; look again at once.
     Worked,
     /// At the node's tip; nothing to do.
@@ -86,7 +110,21 @@ struct Timers {
     last_flush: Instant,
     last_log: Instant,
     last_window: Instant,
+    /// The block the node lacks, if the index is waiting for one.
+    hole: Option<Hole>,
+    /// The last wait given for a hole; zero after a block was indexed.
+    hole_wait: Duration,
 }
+
+struct Hole {
+    height: u64,
+    /// Since when the node has reported that it is not syncing while this block is missing.
+    quiet_since: Option<Instant>,
+    last_log: Option<Instant>,
+}
+
+/// Most often a missing block is logged.
+const HOLE_LOG_EVERY: Duration = Duration::from_secs(300);
 
 enum WindowOutcome {
     Done {
@@ -142,6 +180,8 @@ impl Syncer {
                 last_flush: now,
                 last_log: now,
                 last_window: now,
+                hole: None,
+                hole_wait: Duration::ZERO,
             }),
         }
     }
@@ -167,6 +207,7 @@ impl Syncer {
                     force_mempool = false;
                     continue;
                 }
+                Ok(Step::Waiting(wait)) => wait,
                 Ok(Step::Idle) => {
                     first = false;
                     force_mempool = false;
@@ -202,6 +243,7 @@ impl Syncer {
         tracing::warn!("sync: {text}");
         self.core.shared.update(|p| {
             p.error = Some(text);
+            p.hole_failed = false;
             if fatal {
                 // Wallets must not be served from an index that does not match the node.
                 p.ready_latched = false;
@@ -224,6 +266,7 @@ impl Syncer {
             if let Some((height, header)) = local {
                 if header_hash(&header) == best {
                     let allow = self.may_become_ready().await;
+                    self.clear_hole(None);
                     core.shared.update(|p| {
                         p.node_reachable = true;
                         p.error = None;
@@ -243,8 +286,110 @@ impl Syncer {
                 }
             }
         }
-        self.sync_round().await?;
-        Ok(Step::Worked)
+        match self.sync_round().await {
+            Ok(()) => Ok(Step::Worked),
+            Err(e) => match e.downcast_ref::<MissingBlock>() {
+                Some(missing) => self.on_missing(missing.0).await,
+                None => Err(e),
+            },
+        }
+    }
+
+    /// Forget the block the index was waiting for: all of it, or only when `indexed` reached it.
+    fn clear_hole(&self, indexed: Option<u64>) {
+        {
+            let mut timers = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let (Some(hole), Some(height)) = (&timers.hole, indexed) {
+                if hole.height > height {
+                    return;
+                }
+            }
+            timers.hole = None;
+            timers.hole_wait = Duration::ZERO;
+        }
+        self.core.shared.update(|p| {
+            p.waiting_block = None;
+            if p.hole_failed {
+                p.hole_failed = false;
+                p.error = None;
+            }
+        });
+    }
+
+    /// The node does not have block `height` although its own count says it should: it is still
+    /// filling its chain. Wait (5 s growing to 60 s) and ask again; it becomes an error only
+    /// when the block stays missing for a long time on a node that is not syncing.
+    async fn on_missing(&self, height: u64) -> Result<Step> {
+        let syncing = match self.core.rpc.call("getblockchaininfo", json!([])).await {
+            Ok(info) => Some(node_is_syncing(&info)),
+            Err(_) => None,
+        };
+        let (wait, log, failed) = {
+            let mut timers = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if timers.hole.as_ref().is_none_or(|h| h.height != height) {
+                timers.hole = Some(Hole { height, quiet_since: None, last_log: None });
+            }
+            let wait = if timers.hole_wait.is_zero() {
+                self.tuning.missing_wait_min
+            } else {
+                (timers.hole_wait * 2).min(self.tuning.missing_wait_max)
+            };
+            timers.hole_wait = wait;
+            let hole = timers.hole.as_mut().expect("set above");
+            match syncing {
+                Some(true) => hole.quiet_since = None,
+                Some(false) => {
+                    hole.quiet_since.get_or_insert_with(Instant::now);
+                }
+                None => {}
+            }
+            let failed = hole.quiet_since.is_some_and(|t| t.elapsed() >= self.tuning.missing_error_after);
+            let log = hole.last_log.is_none_or(|t| t.elapsed() >= HOLE_LOG_EVERY);
+            if log {
+                hole.last_log = Some(Instant::now());
+            }
+            (wait, log, failed)
+        };
+        if log {
+            tracing::info!("waiting for the node to supply block {height}");
+        }
+        self.core.shared.update(|p| {
+            p.node_reachable = true;
+            p.waiting_block = Some(height);
+            if let Some(s) = syncing {
+                p.node_syncing = s;
+            }
+            if failed {
+                p.hole_failed = true;
+                p.error = Some(format!(
+                    "the node does not have block {height}; a pruned node cannot serve wallets"
+                ));
+                p.phase = Phase::Error;
+            } else {
+                p.hole_failed = false;
+                p.error = None;
+                if p.phase == Phase::Error {
+                    p.phase = Phase::Backfill;
+                }
+            }
+        });
+        Ok(Step::Waiting(wait))
+    }
+
+    /// While a block is known to be missing: one `getblock` for it, so a retry does not fetch a
+    /// whole window just to find the hole again.
+    async fn probe_missing(&self, height: u64) -> Result<()> {
+        let hash = self.node_hash("getblockhash", json!([height])).await?;
+        let (method, params) = if height == 0 {
+            ("getblockheader", json!([to_display_hex(&hash), false]))
+        } else {
+            ("getblock", json!([to_display_hex(&hash), 0]))
+        };
+        match self.core.rpc.call(method, params).await {
+            Err(RpcError::Node(o)) if o.code == NODE_BLOCK_NOT_FOUND => Err(MissingBlock(height).into()),
+            Err(e) => Err(e.into()),
+            Ok(_) => Ok(()),
+        }
     }
 
     /// Refresh the mempool when due. `true` when unfetched transactions remain.
@@ -305,7 +450,9 @@ impl Syncer {
         let local = core.store.tip()?;
         core.shared.update(|p| {
             p.node_reachable = true;
-            p.error = None;
+            if !p.hole_failed {
+                p.error = None;
+            }
             p.node_height = height;
             p.target_height = height;
             p.indexed_height = local.as_ref().map(|(h, _)| *h);
@@ -330,6 +477,7 @@ impl Syncer {
         };
         if start > height {
             let allow = self.may_become_ready().await;
+            self.clear_hole(None);
             core.shared.update(|p| {
                 p.phase = Phase::Following;
                 if allow {
@@ -341,9 +489,18 @@ impl Syncer {
         }
         let behind = height - start + 1;
         core.shared.update(|p| {
-            p.phase = if behind > 3 { Phase::Backfill } else { Phase::Following };
+            if !p.hole_failed {
+                p.phase = if behind > 3 { Phase::Backfill } else { Phase::Following };
+            }
         });
-        self.state.lock().unwrap_or_else(|p| p.into_inner()).last_window = Instant::now();
+        let known_hole = {
+            let mut timers = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            timers.last_window = Instant::now();
+            timers.hole.as_ref().map(|h| h.height)
+        };
+        if known_hole == Some(start) {
+            self.probe_missing(start).await?;
+        }
         self.fetch_and_index(start, height, tip_hash).await
     }
 
@@ -474,6 +631,9 @@ impl Syncer {
             changed.sort_unstable();
             changed.dedup();
         }
+        // A block was indexed: the wait for a missing one starts again at its shortest.
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).hole_wait = Duration::ZERO;
+        self.clear_hole(Some(last_height));
         let reaches_tip = last_height >= core.shared.snapshot().target_height;
         let allow = reaches_tip && self.may_become_ready().await;
         let (log_line, ready) = {
@@ -546,14 +706,16 @@ async fn fetch_loop(
 ) -> Result<()> {
     let mut a = start;
     let mut average = 0usize;
-    while a <= end {
+    // Highest block this window may reach: lowered when a block turns out to be missing.
+    let mut limit = end;
+    'window: while a <= end {
         let count = if average == 0 {
             16
         } else {
             (tuning.window_bytes / average).clamp(1, tuning.window_max)
         } as u64;
         let count = count.min(tuning.window_max as u64);
-        let b = end.min(a + count - 1);
+        let b = end.min(a + count - 1).min(limit);
         let mut hash = if b == end {
             end_hash
         } else {
@@ -570,7 +732,20 @@ async fn fetch_loop(
             } else {
                 ("getblock", json!([to_display_hex(&hash), 0]))
             };
-            let answer = core.rpc.call(method, params).await?;
+            let answer = match core.rpc.call(method, params).await {
+                Ok(answer) => answer,
+                // The node's own count says it has this block, but it does not yet. Blocks
+                // below it in the window are fetched by height; the hole itself is reported
+                // once nothing below it is left.
+                Err(RpcError::Node(o)) if o.code == NODE_BLOCK_NOT_FOUND => {
+                    if height > a {
+                        limit = height - 1;
+                        continue 'window;
+                    }
+                    return Err(MissingBlock(height).into());
+                }
+                Err(e) => return Err(e.into()),
+            };
             let raw = hex::decode(answer.as_str().context("node returned no hex")?)?;
             if raw.len() < 80 || (height != 0 && raw.len() < 81) || header_hash(&raw[..80]) != hash {
                 bail!("the node returned a different block than asked for");
@@ -585,9 +760,13 @@ async fn fetch_loop(
             return Ok(());
         }
         a = b + 1;
+        limit = end;
     }
     Ok(())
 }
+
+/// JSON-RPC code of the node's "Block not found".
+const NODE_BLOCK_NOT_FOUND: i64 = -5;
 
 /// How far `headers` may lead `blocks` in `getblockchaininfo` before the node counts as syncing.
 const NODE_HEADERS_LEAD: u64 = 6;
@@ -1223,6 +1402,105 @@ mod tests {
         r.syncer.report(&e);
         assert!(!r.chain.is_ready());
         assert_eq!(r.core.shared.snapshot().state(), "error");
+    }
+
+    fn secs(n: u64) -> Step {
+        Step::Waiting(Duration::from_secs(n))
+    }
+
+    #[tokio::test]
+    async fn a_hole_below_the_node_count_while_it_syncs_waits_without_an_error() {
+        let r = rig(base(12));
+        *r.node.ibd.lock().unwrap() = Some(true);
+        r.node.missing_heights.lock().unwrap().insert(7);
+        // Heights 0..=6 are indexed, the hole at 7 is not an error.
+        assert_eq!(r.syncer.step(true, false).await.unwrap(), secs(5));
+        assert_eq!(r.chain.tip().unwrap().unwrap().0, 6);
+        let status = status_for(&r);
+        assert_eq!(status["state"], "syncing");
+        assert_eq!(status["index"]["state"], "waiting_for_node");
+        assert_eq!(status["error"], Value::Null);
+        assert_eq!(status["node"]["syncing"], true);
+        // The wait grows to its cap and stays there.
+        for expected in [10, 20, 40, 60, 60] {
+            assert_eq!(r.syncer.step(false, false).await.unwrap(), secs(expected));
+            assert_eq!(status_for(&r)["error"], Value::Null);
+        }
+        assert_eq!(r.chain.tip().unwrap().unwrap().0, 6);
+        // The node fills the hole: indexing goes on and the wait is forgotten.
+        r.node.missing_heights.lock().unwrap().clear();
+        assert_eq!(r.syncer.step(false, false).await.unwrap(), Step::Worked);
+        assert_eq!(r.chain.tip().unwrap().unwrap().0, 11);
+        assert_eq!(r.core.shared.snapshot().waiting_block, None);
+        assert_eq!(status_for(&r)["error"], Value::Null);
+        assert!(!r.chain.is_ready(), "the node is still syncing");
+        assert_eq!(r.syncer.step(false, false).await.unwrap(), Step::Idle);
+    }
+
+    #[tokio::test]
+    async fn the_wait_for_a_missing_block_starts_again_once_a_block_is_indexed() {
+        let r = rig(base(12));
+        *r.node.ibd.lock().unwrap() = Some(true);
+        r.node.missing_heights.lock().unwrap().insert(5);
+        assert_eq!(r.syncer.step(true, false).await.unwrap(), secs(5));
+        assert_eq!(r.syncer.step(false, false).await.unwrap(), secs(10));
+        // Hole 5 is filled, a new one appears at 9: 5..=8 are indexed, so the wait resets.
+        {
+            let mut missing = r.node.missing_heights.lock().unwrap();
+            missing.clear();
+            missing.insert(9);
+        }
+        assert_eq!(r.syncer.step(false, false).await.unwrap(), secs(5));
+        assert_eq!(r.chain.tip().unwrap().unwrap().0, 8);
+        assert_eq!(r.core.shared.snapshot().waiting_block, Some(9));
+        assert_eq!(r.syncer.step(false, false).await.unwrap(), secs(10));
+    }
+
+    #[tokio::test]
+    async fn a_hole_on_a_node_that_is_not_syncing_is_an_error_only_after_the_long_period() {
+        let r = rig(base(8));
+        *r.node.ibd.lock().unwrap() = Some(false);
+        let tuning = SyncTuning {
+            window_max: 2,
+            missing_error_after: Duration::from_millis(200),
+            ..SyncTuning::default()
+        };
+        let syncer = Syncer::new(r.core.clone(), Arc::new(AtomicBool::new(false)), tuning);
+        syncer.step(true, false).await.unwrap();
+        assert!(r.chain.is_ready());
+        let prev = block_hash(&r.node.chain.lock().unwrap()[7]);
+        for raw in extend(prev, 8, 4, 0) {
+            r.node.push(raw);
+        }
+        r.node.missing_heights.lock().unwrap().insert(10);
+        assert_eq!(syncer.step(false, false).await.unwrap(), secs(5));
+        assert_eq!(r.chain.tip().unwrap().unwrap().0, 9);
+        let status = status_for(&r);
+        assert_eq!(status["error"], Value::Null, "not yet: the period has not passed");
+        assert_eq!(status["index"]["state"], "waiting_for_node");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(syncer.step(false, false).await.unwrap(), secs(10));
+        let status = status_for(&r);
+        assert_eq!(status["state"], "error");
+        assert_eq!(status["error"], "the node does not have block 10; a pruned node cannot serve wallets");
+        assert!(r.chain.is_ready(), "the error alone does not clear the ready latch");
+        // Still retried; when the block arrives the error goes away.
+        assert_eq!(syncer.step(false, false).await.unwrap(), secs(20));
+        assert_eq!(status_for(&r)["state"], "error");
+        r.node.missing_heights.lock().unwrap().clear();
+        assert_eq!(syncer.step(false, false).await.unwrap(), Step::Worked);
+        assert_eq!(r.chain.tip().unwrap().unwrap().0, 11);
+        let status = status_for(&r);
+        assert_eq!((status["state"].clone(), status["error"].clone()), (json!("ready"), Value::Null));
+    }
+
+    #[tokio::test]
+    async fn other_node_errors_during_a_fetch_keep_their_handling() {
+        let r = rig(base(6));
+        r.node.forced.lock().unwrap().insert("getblock".into(), (-32603, "internal".into()));
+        let e = r.syncer.step(true, false).await.unwrap_err();
+        assert!(e.downcast_ref::<MissingBlock>().is_none());
+        assert!(format!("{e:#}").contains("-32603"));
     }
 
     #[test]

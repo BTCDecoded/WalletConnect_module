@@ -43,6 +43,12 @@ pub struct Progress {
     /// Smoothed blocks per second.
     pub blocks_per_s: f64,
     pub error: Option<String>,
+    /// The node does not have this block yet (it is below the node's own block count); the
+    /// index waits for it.
+    pub waiting_block: Option<u64>,
+    /// The missing block has been missing long enough on a node that is not syncing: `error`
+    /// holds the plain message and `phase` is `Error`.
+    pub hole_failed: bool,
     /// Index reached the node's tip at least once in this run.
     pub ready_latched: bool,
     pub db_bytes: u64,
@@ -61,6 +67,8 @@ impl Progress {
             target_height: 0,
             blocks_per_s: 0.0,
             error: None,
+            waiting_block: None,
+            hole_failed: false,
             ready_latched: false,
             db_bytes: 0,
             electrum_listening: false,
@@ -176,6 +184,8 @@ pub fn status_json(progress: &Progress, config: &Config, now: u64) -> Value {
     };
     let index_state = match progress.phase {
         Phase::WaitingForNode | Phase::Starting | Phase::Error => "waiting_for_node",
+        // The node's own chain has a hole the index waits for.
+        _ if progress.waiting_block.is_some() => "waiting_for_node",
         // Caught up with what the node has, but the node itself is still syncing.
         _ if behind <= 3 && progress.node_syncing && !progress.ready_latched => "waiting_for_node",
         _ if behind > 3 => "backfill",
