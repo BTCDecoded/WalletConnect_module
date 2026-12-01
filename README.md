@@ -1,110 +1,262 @@
-# blvm-wallet-gateway
+<p align="center">
+  <img src="docs/logo.png" alt="Wallet Connect module logo" width="160">
+</p>
+<h1 align="center">Wallet Connect module</h1>
 
-A small service that lets existing wallets (Sparrow, Electrum, BlueWallet) use your own node.
-It reads the node only through its normal JSON-RPC over HTTP, keeps a compact address index
-(tiny rows in a RocksDB database) and serves the Electrum protocol to wallets.
-The console starts and supervises it. It runs on a Raspberry Pi.
+A wallet service for [Bitcoin Commons](https://thebitcoincommons.org/) (BLVM) nodes, started and supervised by the
+Commons Node View console as its Wallet Connect module. It is made for Sparrow, Electrum, BlueWallet, Nunchuk and other
+Electrum-protocol wallets: they read their balances and history from your own node, and send transactions through it. It
+never touches your keys.
 
-**No keys.** It never creates wallets and never touches private keys, seeds or signing.
-Logs and the status file hold no addresses, script hashes, transaction ids or credentials.
+> **Status: work in progress.** No build is posted yet: there is no release and no binary to download. To try it you
+> have to build it from source (see [Build from source](#build-from-source)). The console screens shown below are from
+> a development version of the console that is not published; the current console release (0.2.3) does not have them.
+> It has been tested on Testnet4 only.
 
-## Run
+> Naming: the service program and the Rust crate are called `blvm-wallet-gateway`; in the console the module is called
+> **Wallet Connect**. This project is not related to, and does not use, the WalletConnect protocol or network that
+> links wallets to dApps.
 
-    blvm-wallet-gateway --config gateway.toml      # foreground, logs to stderr, SIGTERM stops it
+## What it does, and what it never does
 
-## Config (read at start; restart to change)
+Wallets such as Sparrow and Electrum do not read the chain themselves. They ask a server for the history of their
+addresses. This module is that server, and it runs next to your own node, so your wallet no longer has to ask a public
+server which addresses it owns.
 
-    network = "testnet4"
-    data_dir = "/var/lib/gateway"              # index database in data_dir/index
-    status_file = "/var/lib/gateway/status.json"
-    [node]
-    rpc_url = "http://127.0.0.1:48332"         # plain HTTP only
-    rpc_cookie_file = "<node data>/.cookie"    # or rpc_user + rpc_password
-    # rpc_rate = 5                             # optional: RPC token units per second, 0.1 to 5000
-    [electrum]
-    listen = "0.0.0.0:50001"
-    scope = "lan"                              # device | lan | anywhere
-    max_clients = 32
-    # serve_during_node_sync = false           # true: serve wallets while the node is still syncing (testing)
-    [index]
-    # cache_mb = 128                           # database block cache in MiB, 8 to 4096
-    # block_cache_mb = 64                      # raw blocks kept in memory for wallet questions, 4 to 4096
+- It reads blocks, the mempool and fee estimates from your node and answers wallet questions about them.
+- It sends a transaction that a wallet hands it to your node (`sendrawtransaction`), once, and never repeats it by
+  itself.
+- It **has no keys**. It never creates a wallet, and it never holds private keys, seeds or signing code. Keys stay in
+  the wallet app.
+- The status file never holds addresses, script hashes, transaction ids, client addresses or credentials. The log
+  shows where a client connects from (`device`, `lan` or `other`) and the name the wallet gives itself, never its
+  address.
 
-## The index
+## Screenshots
 
-Compact, in the style of electrs. The database holds only tiny rows (all numbers big-endian):
-`H`+height -> 80-byte header; `F`+script hash[..8]+height ("a script was paid at this height");
-`S`+spent txid[..8]+vout+height ("this outpoint was spent at this height"); `T`+txid[..8]+height
-("a transaction is in the block at this height"); and a schema marker (`compact-2`) and the tip.
-No values, scripts or full hashes are stored, and outputs that start with OP_RETURN get no row.
-When a wallet asks about a script the gateway takes the candidate heights from the rows, reads
-those blocks from the node (`getblock <hash> 0`, kept in a bytes-capped cache) and checks the full
-script hash and the exact spent outpoint there. Rows of blocks a reorganisation dropped may stay:
-they are only false candidates. Unconfirmed transactions live in memory only (nothing about them is
-stored, so a restart cannot show a transaction that is gone). Resolved states are cached only for
-script hashes some wallet has subscribed to; a block, a mempool transaction or a rollback that
-touches a watched script (an output paying it, an input spending one of its outpoints) is reported
-to the subscribers.
+The screenshots show the console (Commons Node View, [`BTCDecoded/blvm-ui`](https://github.com/BTCDecoded/blvm-ui),
+development version, not in a release) with its demo data: host 192.168.1.23, port 50001, Testnet4. Nothing here is a
+real node, wallet or address.
 
-Engine: RocksDB (an LSM tree, as electrs uses), because hundreds of millions of tiny keys inserted
-in random order is its workload; the earlier sled engine did not hold its memory limit with it.
-One block cache of `cache_mb` (default 128 MiB, it also holds the index and filter blocks), at most
-two 32 MiB write buffers, 256 open files, no memory-mapped reads, 2 background jobs; lz4 for the
-upper levels and zstd for the bottom one. Expect the process to stay under about 300 MB resident
-with the defaults, also during a full backfill. The write-ahead log is on (a block's rows are
-written in one atomic batch) and is synced with the status/flush loop, not on every write.
+**Connect: scan the QR code in BlueWallet to use your own node.**
 
-A data folder in another format (the earlier sled engine's, or an unknown marker) is refused at start:
-`state` is `error` in the status file with "index format changed, rebuild the index", and the
-process exits. Nothing is deleted: stop, delete `data_dir/index`, start.
+![Wallet Connect page, Connect, BlueWallet tab with QR code and steps](docs/screenshots/wallets-connect-bluewallet.png)
 
-## Status file
+**Connect: Sparrow, with host, port and "SSL off" ready to copy.**
 
-JSON, rewritten atomically every 2 s and on state change: `state` (`starting`, `syncing`, `ready`,
-`node_unreachable`, `error`), `node` (`reachable`, `height`, `syncing`), `index` (height, `pct`,
-`blocks_per_s`, `eta_s`, `db_bytes`) and `electrum`; `index_engine` is `compact-index 2`. Readiness: the service opens (accepts wallets) only when the index has
-reached the node's best block and the node is not syncing (`node.syncing`; the index state is
-`waiting_for_node` while it is). Opening needs a headers lead of 6 or less (`getblockchaininfo`
-`headers` minus `blocks`) and a tip younger than 6 hours (the time of the node's best block against the
-system clock). While the index is still backfilling and no such check has run yet, `node.syncing` is
-already true when the best block is older than 6 hours (read from the one `getblockheader` the round makes
-anyway). The `initialblockdownload` flag is ignored when both `blocks` and `headers` are given, because the
-official node was seen reporting `true` fully synced and `false` far behind; if either is missing, that
-flag decides, and without it the node is not syncing. An open service closes only when the headers lead is
-above 12 on two re-checks in a row (re-checked every 30 s), or when the node's best block is more than 3
-blocks below our tip or has been below it for 3 rounds in a row. Tip age alone never closes it: a long gap
-between blocks must not close a ready service. A lead between 7 and 12 neither opens a closed service nor
-closes an open one.
-`serve_during_node_sync = true` skips the gate (for a test against an old or frozen chain); `node.syncing` is still reported. A fatal index error (it no longer matches the node,
-or a reorganization deeper than 1000 blocks) sets `state` to `error`, closes the Electrum port and
-drops the clients: stop, delete `data_dir/index`, start. An unreachable node only pauses sync.
-When the node cannot serve a block it should have, the index waits (5 s growing to 60 s); after 30
-minutes in which the node does not report syncing, `error` becomes "the node does not have block
-<height>. If the node is pruned, wallet connections cannot work." The 30-minute clock for a missing
-block restarts whenever the node reports syncing again or the service restarts.
+![Wallet Connect page, Connect, Sparrow tab](docs/screenshots/wallets-connect-sparrow.png)
 
-## Running on a small computer
+**Connect: Electrum, with the server line and QR code.**
 
-Memory is set by two numbers in `[index]`: `cache_mb` (default 128) is the database block cache, and
-`block_cache_mb` (default 64) is the cache of raw blocks kept in memory for wallet questions. The database
-also uses two 32 MB write buffers and at most 256 open files (`max_open_files`). The node must keep all
-blocks (no pruning): the index asks it for any block a wallet question needs, and a pruned node cannot
-answer. Measured on Testnet4 on 2026-11-12: a full build of 124 378 blocks took about 27 minutes on a
-desktop-class ARM machine, the index took 591 MB on disk, and the process held about 165 MB resident
-memory at the end of the build.
+![Wallet Connect page, Connect, Electrum tab](docs/screenshots/wallets-connect-electrum.png)
 
-## Limits
+**Access: choose who may connect, this device or your home network.**
 
-Per script hash the server answers at most 20 000 history entries (confirmed plus unconfirmed), and
-only for a script paid at no more than 5000 heights; above that `get_history`, `get_mempool`,
-`listunspent`, `get_balance` and `subscribe` answer "history too large" (the height limit is checked
-before any block is fetched). A batch holds at most 100 requests. `sendrawtransaction` is sent once and never
-repeated automatically. A single `server.version` string of the form `1.4` or `1.4.x` is accepted.
-`rpc_url` must not contain `user:password@`.
+![Wallet Connect page, Access section](docs/screenshots/wallets-access.png)
 
-## Build (Linux only, inside the OrbStack machine)
+**Connected: the wallets that are connected to your node right now.**
 
-    orb -m blvm-build bash -lc '. "$HOME/.cargo/env"; cd <repo>/blvm-wallet-gateway && export CARGO_TARGET_DIR="$HOME/blvm-target/blvm-wallet-gateway" && cargo build --release'
-    scripts/package.sh <out-dir> <path to the release binary>
+![Wallet Connect page, Connected section with two wallets](docs/screenshots/wallets-connected.png)
 
-Rebuild the index: stop, delete `data_dir/index`, start.
+**While the index builds, the page says so and wallets connect when it is done.**
+
+![Wallet Connect page, Connect section while the index is at 37%](docs/screenshots/wallets-index-building.png)
+
+**Settings, Modules: Wallet Connect is a module you can switch on, open or remove.**
+
+![The Wallet Connect tile in Settings, Modules](docs/screenshots/zoom-settings-wallets-tile.png)
+
+**Close-up: the QR tile.**
+
+<img src="docs/screenshots/zoom-qr-tile.png" alt="The QR tile: Scan in the BlueWallet app" width="260">
+
+**On a phone.**
+
+<img src="docs/screenshots/phone-wallets-connect.png" alt="Wallet Connect page, Connect on a phone" width="320">
+
+## How it works
+
+One service program, started and supervised by the console, runs next to the node:
+
+```
+wallet (Sparrow, Electrum, ...)  <--Electrum protocol, TCP-->  blvm-wallet-gateway  <--JSON-RPC-->  node
+                                                                      |
+                                                              address index (RocksDB)
+```
+
+- It reads blocks from the node over its normal JSON-RPC (plain HTTP), and keeps its own compact address index in a
+  RocksDB database in its data folder.
+- It serves the Electrum protocol (version 1.4) over plain TCP on one port. The default port is 50001. SSL is off.
+- It needs a node that **keeps all blocks** (no pruning). When a wallet asks about an address, the index tells it which
+  blocks to read, and it reads them from the node. A pruned node cannot answer.
+- It opens its port only when the index has reached the node's best block and the node is not syncing, which means the
+  node's header count is at most 6 above its block count and its best block is less than 6 hours old. Until then the
+  port stays closed.
+- An open port closes again in two cases. The node syncs again: its header count is more than 12 above its block
+  count on two checks in a row, the checks being at least 30 seconds apart. Or the node falls behind the index: its
+  best block is more than 3 blocks below the index tip (closes at once), or below it by any amount for 3 rounds in a
+  row. A long gap between blocks never closes an open port. With `serve_during_node_sync = true` the header-count and
+  best-block-age checks are skipped, for opening and for closing; the node-behind rule still applies.
+- Unconfirmed transactions are kept in memory only, so a restart cannot show a transaction that is gone.
+
+The Electrum index entry next to Wallet Connect in the console is this service's own address index; the console gives
+it a separate page for build progress, size on disk and the rebuild button. It is not a separate program.
+
+Measured on Testnet4 on 2026-11-12, on an ARM Linux machine: a full index of 124 378 blocks took about 27 minutes,
+the index took 591 MB on disk, and the process held about 165 MB of memory at the end of the build. These are
+Testnet4 numbers. Mainnet has not been tried.
+
+### The index
+
+The index is compact, in the style of electrs. The database holds only small rows: a header per height, "a script was
+paid at this height", "an outpoint was spent at this height" and "a transaction is in the block at this height". It
+stores no scripts, values or full hashes. The details are read back from the node's blocks when a wallet asks, and
+checked there against the full script hash. Rows of blocks that a reorganization dropped may stay. They are only false
+candidates and the check removes them.
+
+A data folder in another format is refused at start, and so is a damaged one ("index folder is damaged, rebuild the
+index"). The status shows `error` with the reason, and nothing is deleted. To rebuild: stop the service, delete
+`data_dir/index`, start it again.
+
+### Limits
+
+- A script hash may have at most 20 000 history entries (confirmed plus unconfirmed) and may have been paid at no more
+  than 5000 heights. Above that, `get_history`, `get_mempool`, `listunspent`, `get_balance` and `subscribe` answer
+  "history too large".
+- A batch holds at most 100 requests. A connection holds at most 20 000 subscriptions. `max_clients` (default 32)
+  limits the connections. An idle connection is closed after 10 minutes.
+- A reorganization deeper than 1000 blocks, or an index that no longer matches the node, is a fatal error: the service
+  sets `state` to `error`, closes the port and stops serving; rebuild the index.
+
+## Supported Electrum methods
+
+Protocol version 1.4 only. A client that offers a range without 1.4 is refused.
+
+| Group | Methods |
+|---|---|
+| Server | `server.version`, `server.banner`, `server.donation_address`, `server.ping`, `server.features`, `server.peers.subscribe`, `server.add_peer` |
+| Headers | `blockchain.headers.subscribe`, `blockchain.block.header`, `blockchain.block.headers` |
+| Fees | `blockchain.estimatefee`, `blockchain.relayfee`, `mempool.get_fee_histogram` |
+| Addresses | `blockchain.scripthash.get_history`, `.get_mempool`, `.get_balance`, `.listunspent`, `.subscribe`, `.unsubscribe` |
+| Transactions | `blockchain.transaction.get`, `.broadcast`, `.get_merkle`, `.id_from_pos` |
+
+Some of them are stubs: `server.donation_address` answers an empty string, `server.peers.subscribe` an empty list,
+`server.add_peer` answers false and `mempool.get_fee_histogram` an empty list. `blockchain.relayfee` answers a fixed
+0.00001 BTC/kB and is not read from the node. `blockchain.transaction.get` returns the raw hex only; the verbose form
+is refused.
+
+## Configuration
+
+The console writes the config file. By hand, it is a TOML file that is read once at start, so restart the service to
+change it:
+
+```toml
+network = "testnet4"
+data_dir = "/var/lib/gateway"              # the index database is in data_dir/index
+status_file = "/var/lib/gateway/status.json"
+
+[node]
+rpc_url = "http://127.0.0.1:48332"         # plain HTTP only, no user:password@ in the URL
+rpc_cookie_file = "<node data>/.cookie"    # or rpc_user and rpc_password
+# rpc_rate = 5                             # RPC token units per second, 0.1 to 5000 (default 5)
+
+[electrum]
+listen = "0.0.0.0:50001"                   # default 127.0.0.1:50001
+scope = "lan"                              # device | lan | anywhere (default lan)
+max_clients = 32
+# serve_during_node_sync = false           # true: serve wallets while the node is still syncing (for testing)
+
+[index]
+# cache_mb = 128                           # database cache in MiB, 8 to 4096
+# block_cache_mb = 64                      # raw blocks kept in memory for wallet questions, 4 to 4096
+```
+
+`scope` decides which peers may connect, by their address: `device` is this computer only, `lan` adds private
+(10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16), link-local and 100.64.0.0/10 addresses and the IPv6 unique-local and
+link-local ranges, `anywhere` allows every address. It does not change which address the port is bound to (`listen`).
+
+Run it in the foreground (logs go to stderr, SIGTERM or Ctrl-C stops it):
+
+```bash
+blvm-wallet-gateway --config gateway.toml
+```
+
+### Status file
+
+The service rewrites the `status_file` as JSON every 2 seconds and on every state change, for the console to read.
+`state` is `starting`, `syncing`, `ready`, `node_unreachable` or `error`. The `node` block has `reachable`, `height`
+and `syncing`. The `index` block has `indexed_height`, `target_height`, `state`, `pct`, `blocks_per_s`, `eta_s` and
+`db_bytes`. The `electrum` block has `listening`, `listen`, `scope`, `max_clients` and `clients` (each client with
+`id`, `client`, `from` and `since`).
+
+## Check scripts
+
+Both are in `scripts/`, use only the Python standard library, and hold no keys.
+
+- `scripts/electrum-smoke.py HOST PORT [SCRIPTHASH]`: a quick check of a running server. It connects and calls
+  `server.version`, `server.features`, `blockchain.headers.subscribe`, `blockchain.block.header` and
+  `blockchain.estimatefee`. With a script hash it also reads history, balance, unspent outputs, the subscribe status
+  and, for a transaction found, `transaction.get` and `get_merkle`. It prints one PASS or FAIL line per step and exits
+  with a non-zero status if a step failed. It sends read requests only.
+- `scripts/wallet-check.py HOST PORT [--config FILE] [--data DIR]`: a full check against the node's own blocks. It
+  reads the node's RPC address and `rpc_user` / `rpc_password` from the gateway config file, then recomputes headers,
+  transactions, merkle branches, histories and unspent outputs from the raw blocks and compares them with what the
+  server answers. It also checks that a deliberately broken broadcast is refused. Ids are printed as their first 8 hex
+  characters. Without `--config`, the file is `blvm/modules-data/blvm-wallet-gateway.toml` inside `DIR`; `DIR` is
+  `--data`, else `$COMMONS_DATA`, else `~/commons-data`. A config that has only `rpc_cookie_file` is not supported by
+  this script yet.
+
+## Build from source
+
+Linux only so far. You need the Rust toolchain named in `rust-toolchain.toml` (1.88.0; `rustup` picks it up by itself),
+a C++ compiler (g++ or clang++) and libclang (for example `libclang-dev` on Debian or Ubuntu), because RocksDB is
+compiled from source and its bindings are generated with bindgen.
+
+`Cargo.toml` has a `[patch.crates-io]` block that points at four sibling folders: `../blvm-protocol`,
+`../blvm-consensus`, `../blvm-primitives` and `../blvm-secp256k1`. These repositories must be cloned next to this one,
+in the same parent folder:
+
+```bash
+mkdir bitcoin-commons && cd bitcoin-commons
+git clone https://github.com/BTCDecoded/WalletConnect_module.git
+git clone https://github.com/BTCDecoded/blvm-protocol.git
+git clone https://github.com/BTCDecoded/blvm-consensus.git
+git clone https://github.com/BTCDecoded/blvm-primitives.git
+git clone https://github.com/BTCDecoded/blvm-secp256k1.git
+```
+
+Their `main` branches move often. This crate was built and tested against the commits below; check them out before
+building:
+
+```bash
+git -C blvm-protocol   checkout 1bbc6fb   # 0.1.47
+git -C blvm-consensus  checkout ba0dd3f   # 0.1.81
+git -C blvm-primitives checkout ede6efb   # 0.1.34
+git -C blvm-secp256k1  checkout 441173f   # 0.1.17
+```
+
+Then build and test inside this crate's folder:
+
+```bash
+cd WalletConnect_module
+cargo build --release
+cargo test
+```
+
+The binary is `target/release/blvm-wallet-gateway`.
+
+`scripts/package.sh <out-dir> [binary]` lays out a folder (`index.json`, the versioned binary and `sha256sums.txt`)
+from a binary you built yourself. It builds and publishes nothing.
+
+## Not done yet
+
+- TLS (SSL). The port is plain TCP only.
+- Tor.
+- Testing on mainnet. Only Testnet4 has been used.
+- A posted build: no release, no binary, no checksums to download.
+- A test with each real wallet app on a device. The Electrum protocol side is checked with the scripts above and with
+  unit tests, not yet with every wallet app.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
