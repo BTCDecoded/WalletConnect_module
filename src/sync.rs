@@ -15,8 +15,8 @@
 //! One round (`sync_round`) is one of these cases:
 //! (a) our tip is the node's best block: idle;
 //! (b) the best block is above our tip: index forward in windows;
-//! (c) the best block is a stored block below our tip: the node is behind us (it restarted its
-//!     sync). Nothing is rolled back; the round waits, and the ready latch is cleared only when
+//! (c) the best block is a stored block below our tip (found by hash at the height the node
+//!     reported, or one above or below it): the node is behind us (it restarted its sync). Nothing is rolled back; the round waits, and the ready latch is cleared only when
 //!     the node is far behind or stays behind (`NODE_BEHIND_BLOCKS`, `NODE_BEHIND_ROUNDS`);
 //! (d) a window does not link, or the best block is at or below our tip on another branch: walk
 //!     back by header from a hash on the node's chain to a stored block (at most `max_reorg`
@@ -162,7 +162,14 @@ struct Hole {
     /// Since when the node has reported that it is not syncing while this block is missing.
     quiet_since: Option<Instant>,
     last_log: Option<Instant>,
+    /// Rounds that retried this block since it was recorded: every `HOLE_FULL_FETCH_EVERY`-th
+    /// one is a full window fetch instead of the single-hash probe.
+    probes: u32,
 }
+
+/// Every this-many-th retry of the same hole fetches the window again from our tip, so a hash
+/// that came from a stale height lookup is obtained afresh instead of probed for ever.
+const HOLE_FULL_FETCH_EVERY: u32 = 3;
 
 /// Most often a missing block is logged.
 const HOLE_LOG_EVERY: Duration = Duration::from_secs(300);
@@ -497,7 +504,7 @@ impl Syncer {
             let mut timers = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let best_hash = timers.best.map(|(h, _)| h);
             if timers.hole.as_ref().is_none_or(|h| h.height != height) {
-                timers.hole = Some(Hole { height, hash, best: best_hash, quiet_since: None, last_log: None });
+                timers.hole = Some(Hole { height, hash, best: best_hash, quiet_since: None, last_log: None, probes: 0 });
             }
             let wait = if timers.hole_wait.is_zero() {
                 self.tuning.missing_wait_min
@@ -552,7 +559,8 @@ impl Syncer {
 
     /// While a block is known to be missing: one request for it by the hash the fetch asked for,
     /// so a retry does not fetch a whole window just to find the hole again. Only while the
-    /// node's best block is the one that fetch went towards; otherwise the window is fetched.
+    /// node's best block is the one that fetch went towards, and only for two retries in a row
+    /// (`HOLE_FULL_FETCH_EVERY`); otherwise the window is fetched.
     async fn probe_missing(&self, height: u64, hash: Hash) -> Result<()> {
         let (method, params) = if height == 0 {
             ("getblockheader", json!([to_display_hex(&hash), false]))
@@ -715,11 +723,16 @@ impl Syncer {
                 if header_hash(header) == best.hash {
                     return self.caught_up(th).await;
                 }
-                if best.height <= th {
-                    // (c) The best block is one of ours: the node is behind us.
-                    if best.height < th && core.store.header(best.height)?.is_some_and(|h| header_hash(&h) == best.hash) {
-                        return Ok(self.node_behind(th, &best));
+                // (c) The best block is one of ours, below our tip: the node is behind us. The
+                // height the node gave may be off by one, so our headers at that height and its
+                // neighbours are compared by hash (three row reads, never more).
+                for height in [best.height, best.height.saturating_add(1), best.height.saturating_sub(1)] {
+                    if height < th && core.store.header(height)?.is_some_and(|h| header_hash(&h) == best.hash) {
+                        let found = Best { hash: best.hash, height, time: best.time };
+                        return Ok(self.node_behind(th, &found));
                     }
+                }
+                if best.height <= th {
                     // (d) Another branch, not longer than ours.
                     tracing::info!("the node's best block is on another branch; checking for a fork");
                     return self.follow_chain(best.hash, true, &best, Some(th)).await;
@@ -737,11 +750,21 @@ impl Syncer {
         let known_hole = {
             let mut timers = self.state.lock().unwrap_or_else(|p| p.into_inner());
             timers.last_window = Instant::now();
+            if timers.last_recheck.is_none() && unix_now().saturating_sub(best.time) > NODE_TIP_MAX_AGE_SECS {
+                // No `getblockchaininfo` check has run yet; the best block's own time already says
+                // the node is syncing (no extra call).
+                core.shared.update(|p| p.node_syncing = true);
+            }
             timers
                 .hole
-                .as_ref()
+                .as_mut()
                 .filter(|h| h.height == start && h.best == Some(best.hash))
-                .map(|h| h.hash)
+                .and_then(|h| {
+                    h.probes = h.probes.saturating_add(1);
+                    // Every third retry (and always when the best block changed: the filter above)
+                    // goes through the full fetch, which asks the node for the hash again.
+                    (h.probes % HOLE_FULL_FETCH_EVERY != 0).then_some(h.hash)
+                })
         };
         if let Some(hash) = known_hole {
             self.probe_missing(start, hash).await?;
@@ -1659,6 +1682,76 @@ mod tests {
         r.node.missing_heights.lock().unwrap().clear();
         run_until_idle(&r.syncer).await;
         assert_eq!(r.chain.tip().unwrap().unwrap().0, 6);
+    }
+
+    /// N1. The hole was recorded with a hash from a stale height lookup, which the node never
+    /// serves. The lookup is right again later, but the best block does not change: every third
+    /// retry fetches the window again from our tip, asks for the hash afresh and fills the hole.
+    #[tokio::test]
+    async fn a_hole_with_a_stale_hash_is_resolved_by_the_periodic_full_fetch() {
+        let r = synced(5).await;
+        let prev = block_hash(&r.node.chain.lock().unwrap()[4]);
+        for raw in extend(prev, 5, 3, 0) {
+            r.node.push(raw);
+        }
+        // The lookups for heights 5 and 6 (the window tops) answer blocks the node does not serve.
+        let ghost = mk_block(prev, 999, vec![tx(999, &[], &[(50, S0)])]);
+        r.node.height_override.lock().unwrap().insert(5, ghost.clone());
+        r.node.height_override.lock().unwrap().insert(6, ghost);
+        assert_eq!(r.syncer.step(false, false).await.unwrap(), secs(5));
+        assert_eq!(r.core.shared.snapshot().waiting_block, Some(5));
+        assert_eq!(r.chain.tip().unwrap().unwrap().0, 4);
+        // The lookup is right again; the best block stays the same.
+        r.node.height_override.lock().unwrap().clear();
+        let lookups = calls(&r, "getblockhash");
+        // Two retries probe the recorded hash and stay missing, without a height lookup.
+        assert!(matches!(r.syncer.step(false, false).await.unwrap(), Step::Waiting(_)));
+        assert!(matches!(r.syncer.step(false, false).await.unwrap(), Step::Waiting(_)));
+        assert_eq!(calls(&r, "getblockhash"), lookups);
+        assert_eq!(r.chain.tip().unwrap().unwrap().0, 4);
+        // The third retry is a full fetch: the hole fills.
+        assert_eq!(r.syncer.step(false, false).await.unwrap(), Step::Worked);
+        assert!(calls(&r, "getblockhash") > lookups);
+        assert_eq!(r.chain.tip().unwrap().unwrap().0, 7);
+        assert_eq!(r.core.shared.snapshot().waiting_block, None);
+        run_until_idle(&r.syncer).await;
+    }
+
+    /// N3. The node's best block is our stored block far below our tip, and the node labels it one
+    /// too high or one too low: still the node-behind wait, nothing rolled back, no fatal error.
+    #[tokio::test]
+    async fn a_best_block_with_a_height_off_by_one_is_still_node_behind() {
+        for shift in [1i64, -1] {
+            let r = synced(10).await;
+            let tuning = SyncTuning { window_max: 2, max_reorg: 2, ..SyncTuning::default() };
+            let syncer = Syncer::new(r.core.clone(), Arc::new(AtomicBool::new(false)), tuning);
+            let before = headers_of(&r, 0..10);
+            r.node.chain.lock().unwrap().truncate(3);
+            r.node.height_shift.store(shift, Ordering::Relaxed);
+            assert_eq!(syncer.step(false, false).await.unwrap(), secs(2), "shift {shift}");
+            assert_eq!(r.chain.tip().unwrap().unwrap().0, 9);
+            assert_eq!(headers_of(&r, 0..10), before, "no row was dropped");
+            let status = status_for(&r);
+            assert_eq!(status["error"], Value::Null);
+            assert_eq!(status["node"]["height"], 2);
+            assert_eq!(status["index"]["state"], "waiting_for_node");
+        }
+    }
+
+    /// N4. While the index backfills and no readiness check has run, an old best block already
+    /// shows `node.syncing`; a fresh one leaves it false. No `getblockchaininfo` call is needed.
+    #[tokio::test]
+    async fn node_syncing_is_reported_from_the_best_block_age_while_backfilling() {
+        let old = unix_now() - 10 * 3600;
+        let r = rig(extend_at([0; 32], 0, 8, 0, old));
+        r.node.missing_heights.lock().unwrap().insert(4);
+        assert_eq!(r.syncer.step(true, false).await.unwrap(), secs(5));
+        assert_eq!(calls(&r, "getblockchaininfo"), 1, "one call, made by the hole check; the status needs none");
+        assert_eq!(status_for(&r)["node"]["syncing"], true);
+        let fresh = rig(base(8));
+        fresh.node.missing_heights.lock().unwrap().insert(4);
+        assert_eq!(fresh.syncer.step(true, false).await.unwrap(), secs(5));
+        assert_eq!(status_for(&fresh)["node"]["syncing"], false);
     }
 
     /// Blocks 6..=12 on top of a synced 0..=5; the node's height lookup for 7 answers a stale

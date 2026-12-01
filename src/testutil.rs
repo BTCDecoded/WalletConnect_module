@@ -154,6 +154,8 @@ pub struct FakeNode {
     /// Applied once, right after the next `getbestblockhash` was answered: `reorg(height, blocks)`
     /// (a block that arrives, or a reorganisation, between two calls of a round).
     pub after_best: Mutex<Option<(usize, Vec<Vec<u8>>)>>,
+    /// Added to the `height` a verbose `getblockheader` reports (a node whose height is off by one).
+    pub height_shift: std::sync::atomic::AtomicI64,
 }
 
 impl FakeNode {
@@ -290,7 +292,8 @@ impl FakeNode {
                     // Like the real node: verbose unless `false` is given.
                     Some(raw) if params[1].as_bool() != Some(false) => {
                         let hash = block_hash(raw);
-                        let height = Self::height_of(&chain, &stale, hash);
+                        let height = Self::height_of(&chain, &stale, hash)
+                            .map(|h| (h as i64 + self.height_shift.load(Ordering::Relaxed)).max(0) as u64);
                         let time = u32::from_le_bytes(raw[68..72].try_into().unwrap());
                         ok(json!({
                             "hash": to_display_hex(&hash),

@@ -62,13 +62,19 @@ process exits. Nothing is deleted: stop, delete `data_dir/index`, start.
 
 JSON, rewritten atomically every 2 s and on state change: `state` (`starting`, `syncing`, `ready`,
 `node_unreachable`, `error`), `node` (`reachable`, `height`, `syncing`), `index` (height, `pct`,
-`blocks_per_s`, `eta_s`, `db_bytes`) and `electrum`; `index_engine` is `compact-index 2`. Wallets are accepted only when the index has
-reached the node tip and the node itself is not still syncing (`node.syncing`; the index state is
-`waiting_for_node` while it is). The node counts as syncing when `getblockchaininfo` gives both `blocks` and `headers` and `headers` is
-more than 6 above `blocks`, or when the time of the node's best block (the header the index holds for its
-own tip once caught up) is more than 6 hours older than the system clock; the `initialblockdownload` flag
-is ignored then, because the official node was seen reporting `true` fully synced and `false` far behind.
-If `blocks` or `headers` is missing, that flag decides, and without it the node is not syncing.
+`blocks_per_s`, `eta_s`, `db_bytes`) and `electrum`; `index_engine` is `compact-index 2`. Readiness: the service opens (accepts wallets) only when the index has
+reached the node's best block and the node is not syncing (`node.syncing`; the index state is
+`waiting_for_node` while it is). Opening needs a headers lead of 6 or less (`getblockchaininfo`
+`headers` minus `blocks`) and a tip younger than 6 hours (the time of the node's best block against the
+system clock). While the index is still backfilling and no such check has run yet, `node.syncing` is
+already true when the best block is older than 6 hours (read from the one `getblockheader` the round makes
+anyway). The `initialblockdownload` flag is ignored when both `blocks` and `headers` are given, because the
+official node was seen reporting `true` fully synced and `false` far behind; if either is missing, that
+flag decides, and without it the node is not syncing. An open service closes only when the headers lead is
+above 12 on two re-checks in a row (re-checked every 30 s), or when the node's best block is more than 3
+blocks below our tip or has been below it for 3 rounds in a row. Tip age alone never closes it: a long gap
+between blocks must not close a ready service. A lead between 7 and 12 neither opens a closed service nor
+closes an open one.
 `serve_during_node_sync = true` skips the gate (for a test against an old or frozen chain); `node.syncing` is still reported. A fatal index error (it no longer matches the node,
 or a reorganization deeper than 1000 blocks) sets `state` to `error`, closes the Electrum port and
 drops the clients: stop, delete `data_dir/index`, start. An unreachable node only pauses sync.
@@ -76,6 +82,16 @@ When the node cannot serve a block it should have, the index waits (5 s growing 
 minutes in which the node does not report syncing, `error` becomes "the node does not have block
 <height>. If the node is pruned, wallet connections cannot work." The 30-minute clock for a missing
 block restarts whenever the node reports syncing again or the service restarts.
+
+## Running on a small computer
+
+Memory is set by two numbers in `[index]`: `cache_mb` (default 128) is the database block cache, and
+`block_cache_mb` (default 64) is the cache of raw blocks kept in memory for wallet questions. The database
+also uses two 32 MB write buffers and at most 256 open files (`max_open_files`). The node must keep all
+blocks (no pruning): the index asks it for any block a wallet question needs, and a pruned node cannot
+answer. Measured on Testnet4 on 2026-11-12: a full build of 124 378 blocks took about 27 minutes on a
+desktop-class ARM machine, the index took 591 MB on disk, and the process held about 165 MB resident
+memory at the end of the build.
 
 ## Limits
 
