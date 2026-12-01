@@ -332,9 +332,10 @@ impl Syncer {
         );
         let fatal = e.downcast_ref::<FatalSync>().is_some();
         tracing::warn!("sync: {text}");
-        self.core.shared.update(|p| {
+        let cleared = self.core.shared.update(|p| {
             p.error = Some(text);
             p.hole_failed = false;
+            let was = p.ready_latched;
             if fatal {
                 // Wallets must not be served from an index that does not match the node.
                 p.ready_latched = false;
@@ -345,7 +346,11 @@ impl Syncer {
             } else {
                 p.phase = Phase::Error;
             }
+            was && !p.ready_latched
         });
+        if cleared {
+            self.reset_close_strikes();
+        }
     }
 
     /// One look at the node: poll the tip, index what is missing, or refresh the mempool.
@@ -362,7 +367,8 @@ impl Syncer {
                     self.clear_hole(None);
                     self.reset_stall();
                     self.reset_behind();
-                    core.shared.update(|p| {
+                    let opened = core.shared.update(|p| {
+                        let was = p.ready_latched;
                         p.node_reachable = true;
                         p.error = None;
                         p.node_height = height;
@@ -372,7 +378,11 @@ impl Syncer {
                         if allow {
                             p.ready_latched = true;
                         }
+                        !was && p.ready_latched
                     });
+                    if opened {
+                        self.reset_close_strikes();
+                    }
                     if self.maybe_mempool(force_mempool, true).await? {
                         // Transactions are still waiting to be fetched: come back at once.
                         return Ok(Step::Worked);
@@ -424,6 +434,12 @@ impl Syncer {
     /// The node is not behind our tip: the count of consecutive behind rounds starts again.
     fn reset_behind(&self) {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).behind_rounds = 0;
+    }
+
+    /// The ready latch was set or cleared: a leftover count of headers-lead re-checks belongs to
+    /// the old state and must not carry over.
+    fn reset_close_strikes(&self) {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).close_strikes = 0;
     }
 
     fn reset_stall(&self) {
@@ -649,6 +665,7 @@ impl Syncer {
                 p.ready_latched = false;
                 p.node_syncing = true;
             });
+            self.reset_close_strikes();
             return false;
         }
         let syncing = match self.core.rpc.call("getblockchaininfo", json!([])).await {
@@ -747,15 +764,13 @@ impl Syncer {
                 p.phase = if behind > 3 { Phase::Backfill } else { Phase::Following };
             }
         });
-        let known_hole = {
+        let (known_hole, best_is_old) = {
             let mut timers = self.state.lock().unwrap_or_else(|p| p.into_inner());
             timers.last_window = Instant::now();
-            if timers.last_recheck.is_none() && unix_now().saturating_sub(best.time) > NODE_TIP_MAX_AGE_SECS {
-                // No `getblockchaininfo` check has run yet; the best block's own time already says
-                // the node is syncing (no extra call).
-                core.shared.update(|p| p.node_syncing = true);
-            }
-            timers
+            // No `getblockchaininfo` check has run yet and the best block's own time already says
+            // the node is syncing (no extra call): the status is updated after the lock.
+            let best_is_old = timers.last_recheck.is_none() && unix_now().saturating_sub(best.time) > NODE_TIP_MAX_AGE_SECS;
+            let known_hole = timers
                 .hole
                 .as_mut()
                 .filter(|h| h.height == start && h.best == Some(best.hash))
@@ -764,8 +779,12 @@ impl Syncer {
                     // Every third retry (and always when the best block changed: the filter above)
                     // goes through the full fetch, which asks the node for the hash again.
                     (h.probes % HOLE_FULL_FETCH_EVERY != 0).then_some(h.hash)
-                })
+                });
+            (known_hole, best_is_old)
         };
+        if best_is_old {
+            core.shared.update(|p| p.node_syncing = true);
+        }
         if let Some(hash) = known_hole {
             self.probe_missing(start, hash).await?;
         }
@@ -783,7 +802,8 @@ impl Syncer {
     async fn caught_up(&self, height: u64) -> Result<Round> {
         let allow = self.may_become_ready().await;
         self.clear_hole(None);
-        self.core.shared.update(|p| {
+        let opened = self.core.shared.update(|p| {
+            let was = p.ready_latched;
             p.phase = Phase::Following;
             if allow {
                 p.ready_latched = true;
@@ -791,7 +811,11 @@ impl Syncer {
             p.node_height = height;
             p.target_height = height;
             p.indexed_height = Some(height);
+            !was && p.ready_latched
         });
+        if opened {
+            self.reset_close_strikes();
+        }
         Ok(Round::CaughtUp)
     }
 
@@ -820,7 +844,8 @@ impl Syncer {
             );
         }
         self.clear_hole(None);
-        self.core.shared.update(|p| {
+        let cleared = self.core.shared.update(|p| {
+            let was = p.ready_latched;
             if close {
                 p.ready_latched = false;
                 p.node_syncing = true;
@@ -832,7 +857,11 @@ impl Syncer {
             if !p.hole_failed {
                 p.phase = Phase::Following;
             }
+            was && !p.ready_latched
         });
+        if cleared {
+            self.reset_close_strikes();
+        }
         Round::NodeBehind
     }
 
@@ -851,7 +880,9 @@ impl Syncer {
         };
         let (fork, hashes) = self.walk_to_stored(from, th).await?;
         if hashes.is_empty() && fork < th && from_best {
-            return Ok(self.node_behind(th, best));
+            // The height comes from our own chain (`fork`), never from the node's report.
+            let ours = Best { hash: best.hash, height: fork, time: best.time };
+            return Ok(self.node_behind(th, &ours));
         }
         if th - fork > self.tuning.max_reorg {
             // `walk_to_stored` only matches within the limit; kept so no path rolls back deeper.
@@ -1051,7 +1082,8 @@ impl Syncer {
             if log_due {
                 timers.last_log = Instant::now();
             }
-            let snapshot = core.shared.update(|p| {
+            let (snapshot, opened) = core.shared.update(|p| {
+                let was = p.ready_latched;
                 p.indexed_height = Some(last_height);
                 p.blocks_per_s = if p.blocks_per_s <= 0.0 { sample } else { 0.7 * p.blocks_per_s + 0.3 * sample };
                 if last_height >= p.target_height {
@@ -1060,8 +1092,11 @@ impl Syncer {
                     }
                     p.phase = Phase::Following;
                 }
-                p.clone()
+                (p.clone(), !was && p.ready_latched)
             });
+            if opened {
+                timers.close_strikes = 0;
+            }
             let line = log_due.then(|| {
                 let pct = last_height as f64 / snapshot.target_height.max(1) as f64 * 100.0;
                 format!(
@@ -2045,6 +2080,57 @@ mod tests {
         lead(6);
         syncer.step(false, false).await.unwrap();
         assert!(r.chain.is_ready());
+    }
+
+    /// The node's best block is our stored block 2, but the node labels it far too high (7): the
+    /// walk from the best block ends on a stored ancestor. The "more than three blocks below our
+    /// tip" decision must use our own height for it (9 - 2 = 7: closed at once), not the label
+    /// (9 - 7 = 2: would keep serving).
+    #[tokio::test]
+    async fn a_walk_that_ends_on_a_stored_ancestor_decides_node_behind_by_our_own_height() {
+        let r = synced(10).await;
+        let before = headers_of(&r, 0..10);
+        r.node.chain.lock().unwrap().truncate(3);
+        r.node.height_shift.store(5, Ordering::Relaxed);
+        assert_eq!(r.syncer.step(false, false).await.unwrap(), secs(2));
+        assert!(!r.chain.is_ready(), "seven blocks below our tip closes the listener in the first round");
+        assert_eq!(r.chain.tip().unwrap().unwrap().0, 9);
+        assert_eq!(headers_of(&r, 0..10), before, "nothing was rolled back");
+        assert_eq!(r.core.shared.snapshot().node_height, 2, "the height shown is our own");
+    }
+
+    /// A strike left over from before the latch was cleared another way (node-behind) must not
+    /// count after the service has opened again: one re-check with a large lead does not close it.
+    #[tokio::test]
+    async fn a_headers_lead_strike_does_not_survive_the_latch_being_cleared_and_set_again() {
+        let r = rig(base(5));
+        let tuning = SyncTuning { window_max: 2, recheck_every: Duration::ZERO, ..SyncTuning::default() };
+        let syncer = Syncer::new(r.core.clone(), Arc::new(AtomicBool::new(false)), tuning);
+        syncer.step(true, false).await.unwrap();
+        assert!(r.chain.is_ready());
+        *r.node.ibd.lock().unwrap() = Some(false);
+        *r.node.info_blocks.lock().unwrap() = Some(4);
+        let lead = |n: u64| *r.node.info_headers.lock().unwrap() = Some(4 + n);
+        // One strike.
+        lead(13);
+        syncer.step(false, false).await.unwrap();
+        assert!(r.chain.is_ready());
+        // The node falls far behind: the latch is cleared by the node-behind path.
+        let full = r.node.chain.lock().unwrap().clone();
+        r.node.chain.lock().unwrap().truncate(1);
+        syncer.step(false, false).await.unwrap();
+        assert!(!r.chain.is_ready());
+        // The node is back and level: the service opens again.
+        *r.node.chain.lock().unwrap() = full;
+        lead(0);
+        syncer.step(false, false).await.unwrap();
+        assert!(r.chain.is_ready());
+        // A single re-check with a large lead is one strike, not the second.
+        lead(13);
+        syncer.step(false, false).await.unwrap();
+        assert!(r.chain.is_ready(), "one strike after the reopening does not close");
+        syncer.step(false, false).await.unwrap();
+        assert!(!r.chain.is_ready(), "two in a row do");
     }
 
     /// Our chain 0..=5 is stored. The node's best chain is 0..=12; its height lookup for 7 still
