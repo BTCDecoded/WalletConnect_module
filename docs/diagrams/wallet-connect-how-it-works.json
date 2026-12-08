@@ -1,0 +1,74 @@
+{
+  "name": "wallet-connect-how-it-works",
+  "grid": {
+    "w": 350,
+    "h": 160
+  },
+  "nodes": [
+    {
+      "id": "wallet",
+      "title": "Wallet app",
+      "text2": "Sparrow, Electrum, BlueWallet, Nunchuk",
+      "icon": "wallet",
+      "col": -0.05,
+      "row": 0,
+      "w": 200
+    },
+    {
+      "id": "gateway",
+      "title": "blvm-wallet-gateway",
+      "text2": "Wallet Connect module",
+      "icon": "sync",
+      "color": "orange",
+      "fill": "tinted",
+      "col": 1,
+      "row": 0
+    },
+    {
+      "id": "node",
+      "title": "Node",
+      "text2": "Bitcoin Commons (BLVM)",
+      "icon": "server",
+      "col": 1.95,
+      "row": 0
+    },
+    {
+      "id": "index",
+      "type": "database",
+      "title": "Address index",
+      "text2": "RocksDB, in its data folder",
+      "col": 1,
+      "row": 1
+    },
+    {
+      "id": "keys",
+      "type": "note",
+      "title": "Keys stay in the wallet",
+      "icon": "nokey",
+      "color": "green",
+      "col": -0.05,
+      "row": 0.68
+    }
+  ],
+  "edges": [
+    {
+      "from": "wallet",
+      "to": "gateway",
+      "label": "Electrum protocol",
+      "label2": "plain TCP,\ndefault port 50001",
+      "heads": "both"
+    },
+    {
+      "from": "gateway",
+      "to": "node",
+      "label": "JSON-RPC",
+      "label2": "plain HTTP",
+      "heads": "both"
+    },
+    {
+      "from": "gateway",
+      "to": "index"
+    }
+  ],
+  "padding": 28
+}

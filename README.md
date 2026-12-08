@@ -78,11 +78,11 @@ real node, wallet or address.
 
 One service program, started and supervised by the console, runs next to the node:
 
-```
-wallet (Sparrow, Electrum, ...)  <--Electrum protocol, TCP-->  blvm-wallet-gateway  <--JSON-RPC-->  node
-                                                                      |
-                                                              address index (RocksDB)
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/wallet-connect-how-it-works-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/diagrams/wallet-connect-how-it-works-light.png">
+  <img alt="Diagram: a wallet app (Sparrow, Electrum, BlueWallet or Nunchuk) talks to blvm-wallet-gateway, the Wallet Connect module, over the Electrum protocol on plain TCP, default port 50001. The gateway talks to the node (Bitcoin Commons, BLVM) over JSON-RPC on plain HTTP, and keeps an address index in a RocksDB database in its data folder. Keys stay in the wallet." src="docs/diagrams/wallet-connect-how-it-works-dark.png" width="980">
+</picture>
 
 - It reads blocks from the node over its normal JSON-RPC (plain HTTP), and keeps its own compact address index in a
   RocksDB database in its data folder.
